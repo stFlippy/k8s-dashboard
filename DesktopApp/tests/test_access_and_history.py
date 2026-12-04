@@ -87,6 +87,7 @@ class AccessAndHistoryTests(unittest.TestCase):
         from quaber.request_policy import credentials_revision
         guard = WriteGuard(lambda: True, lambda cid: credentials_revision(api.cluster(cid)), clock)
         api.access_denied = Mock()
+        api.access_profile_recheck = Mock()
         api.opener = Mock()
         for method, path, lock in (("GET", "/api/v1/pods", False),
             ("POST", "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", False),
@@ -102,11 +103,29 @@ class AccessAndHistoryTests(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     pool.submit(api.request, "c", path, method, payload, permit=permit).result()
             self.assertEqual(api.access_denied.called, lock)
+            self.assertEqual(api.access_profile_recheck.called,
+                             not path.startswith('/apis/authorization.k8s.io/'))
+            api.access_profile_recheck.reset_mock()
         self.assertTrue(server_forbidden("Error from server (Forbidden): pods/exec is forbidden"))
         self.assertFalse(server_forbidden("application: forbidden operation"))
 
 
 class NextInterfaceTests(ShellFixture, unittest.TestCase):
+    def test_explicit_forbidden_rechecks_and_persists_rights_once(self):
+        from test_storage import CONFIG
+        cluster = self.window.store.put_cluster('Fixture', 'https://example.test:6443', 'user', CONFIG)
+        self.window.store.update_access_profile(cluster['id'], cluster['encryptedKubeconfig'],
+                                                {'level': 'Администратор', 'detail': 'Старые права'})
+        self.api.access_summary.return_value = {'level': 'Чтение', 'detail': 'Новые права'}
+        self.window.access_profile_recheck_needed.emit(cluster['id'])
+        self.wait()
+        self.assertEqual(self.window.store.clusters()[0]['accessProfile']['level'], 'Чтение')
+        self.api.access_summary.assert_called_once()
+        self.assertTrue(self.api.access_summary.call_args.kwargs['force'])
+        self.window.access_profile_recheck_needed.emit(cluster['id'])
+        self.app.processEvents()
+        self.api.access_summary.assert_called_once()
+
     def test_same_sidebar_button_closes_nested_cards_with_discard_cancel(self):
         parent = self.open_panel("deployment")
         child = self.open_panel("pod")
@@ -201,6 +220,8 @@ class NextInterfaceTests(ShellFixture, unittest.TestCase):
         from test_storage import CONFIG
         record = self.window.store.put_cluster("Fixture", "https://example.test:6443", "user", CONFIG)
         self.api.access_summary.return_value = {"level": "Чтение", "detail": "team: Просмотр Pod"}
+        self.window.store.update_access_profile(record['id'], record['encryptedKubeconfig'],
+                                                self.api.access_summary.return_value)
         observations = []
         def inspect():
             dialog = QApplication.activeModalWidget()

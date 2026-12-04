@@ -10,6 +10,37 @@ from test_v3_requests import fake_api
 
 
 class MainDispatchTests(fixture.MatrixFixture, unittest.TestCase):
+    def test_failed_cluster_refresh_keeps_last_pods_and_counts_one_attempt(self):
+        import copy
+        from quaber.widgets import COLORS, pod_marker_style
+        w = self.window
+        baseline = copy.deepcopy(w.snapshot['c'])
+        baseline['_read_success'] = True
+        w.show()
+        self.app.processEvents()
+        with patch('quaber.fetch_plan.collect_cluster', side_effect=RuntimeError('synthetic offline')):
+            for attempt in (1, 2, 3):
+                w.refresh_matrix()
+                until = time.monotonic() + 3
+                while (w.loading_matrix or w.background.running) and time.monotonic() < until:
+                    QTest.qWait(5)
+                self.assertFalse(w.loading_matrix)
+                self.assertEqual(w._cluster_data_failures['c'], attempt)
+                self.assertEqual(w.snapshot['c']['namespaces']['ns']['pods'], [self.pod])
+                self.assertTrue(w.snapshot['c']['namespaces']['ns']['_stale'])
+                visuals = [visual for values in w.matrix._cell_visuals.values() for visual in values]
+                self.assertTrue(any(pod_marker_style(visual) == (COLORS['Running'], False)
+                                    for visual in visuals))
+                self.assertEqual(w.cluster_alert.severity, 3 if attempt == 3 else 1)
+        with patch('quaber.fetch_plan.collect_cluster', return_value=(baseline, [])):
+            w.refresh_matrix()
+            until = time.monotonic() + 3
+            while (w.loading_matrix or w.background.running) and time.monotonic() < until:
+                QTest.qWait(5)
+        self.assertNotIn('c', w._cluster_data_failures)
+        self.assertEqual(w.cluster_alert_text.text(), '')
+        self.assertEqual(w.cluster_alert.severity, 0)
+
     def test_repeated_minimize_restore_does_not_cancel_or_restart_inflight_read(self):
         w = self.window
         w.store.clusters = lambda: []

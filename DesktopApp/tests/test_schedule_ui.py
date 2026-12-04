@@ -36,7 +36,7 @@ class ScheduleUiTests(unittest.TestCase):
         self.assertEqual(visual.status,'Scheduled')
         self.assertNotEqual(COLORS['Scheduled'],COLORS['Pending'])
         self.assertEqual(self.window.matrix_data[(row,1)][4],[])
-        self.assertIn('1  Total Pods',label_text(self.window.summary_label))
+        self.assertIn('1  Total Objs',label_text(self.window.summary_label))
         old = self.window.matrix.item(row,1)
         with patch.object(self.window.api,'request') as request,patch.object(self.window.matrix,'clear') as clear:
             for _ in range(4): self.window.schedules.tick()

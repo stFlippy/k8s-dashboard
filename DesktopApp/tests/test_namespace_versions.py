@@ -67,7 +67,7 @@ class NamespacePageTests(ShellFixture, unittest.TestCase):
         service = self.window.inventory
         deferred = Deferred()
         service.set_demanded(True)
-        with patch.object(self.window, 'background', deferred):
+        with patch.object(self.window, 'background', deferred), patch('quaber.inventory.polling_allowed', return_value=True):
             service.refresh({cluster['id']}, force=True)
             self.assertEqual(len(deferred.jobs),1)
             deferred.finish(job_id=deferred.jobs[0].id, failure='Forbidden')
@@ -90,6 +90,30 @@ class NamespacePageTests(ShellFixture, unittest.TestCase):
         self.assertEqual(page.table.columnCount(), 3)
         self.assertEqual(page.table.item(0, 0).data(Qt.ItemDataRole.UserRole), 'Неполные данные')
         self.assertEqual(page.table.item(0, 2).text(), 'Нет данных')
+
+    def test_available_namespaces_remain_comparable_when_other_cluster_fails(self):
+        cluster, source = self.cache()
+        other = self.window.store.put_cluster('Down', 'https://down.test:6443', 'user',
+                                              CONFIG.replace('https://example.test:6443', 'https://down.test:6443'))
+        page = self.window.versions_page
+        self.window.navigate_workspace(self.window.tabs.indexOf(page))
+        service = self.window.inventory
+        service.cancel_reads()
+        failed = dict(cluster_id=other['id'], cluster_name='Down', server=other['server'],
+                      namespaces=[], namespace_count=None, records=[], errors=['No route'],
+                      captured_at=source['captured_at'])
+        service.snapshots[other['id']] = (service.signature(other), time.monotonic(), failed)
+        service.results[cluster['id']] = ('READY', '')
+        service.results[other['id']] = ('FAILED', 'No route')
+        page.namespaces.selected = {(cluster['id'], 'dev'), (cluster['id'], 'prod')}
+        page.label_keys = ['GIT_BRANCH']
+        page.render()
+        self.assertEqual(page.table.columnCount(), 3)
+        self.assertEqual(page.table.item(0, 0).data(Qt.ItemDataRole.UserRole), 'Совпадает')
+        self.assertIn('недоступны: Down', page.status.text())
+        with patch('quaber.inventory.polling_allowed', return_value=True):
+            self.assertIn('Данные остальных кластеров показаны',
+                          service.status_text([cluster['id'], other['id']]))
 
     def test_namespace_picker_and_per_label_colors_in_both_themes(self):
         cluster, source = self.cache()

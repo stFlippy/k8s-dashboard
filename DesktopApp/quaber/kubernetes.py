@@ -91,6 +91,7 @@ class Kubernetes:
         self.authorization = authorization if authorization is not None else ClusterAuthorization(store, proxy)
         self.authorization_required = None
         self.access_denied = None
+        self.access_profile_recheck = None
         self.cache = cache if cache is not None else SnapshotCache()
         from .request_policy import RequestPolicy
         from .endpoint_budget import EndpointBudget
@@ -142,6 +143,26 @@ class Kubernetes:
             callback(cluster_id)
 
     def request(self, cluster_id: str, path: str, method: str = "GET", payload: dict | None = None, text: bool = False, max_bytes: int | None = 4 * 1024 * 1024, _retried=False, content_type="application/json", *, sink=None, budget=30, permit=None):
+        trace = getattr(self, 'speed_trace', None)
+        started = time.monotonic() if trace is not None and trace.enabled else None
+        outcome = 'OK'
+        try:
+            return self._request_scheduled(cluster_id, path, method, payload, text, max_bytes,
+                                           _retried, content_type, sink=sink, budget=budget, permit=permit)
+        except BaseException as exc:
+            outcome = type(exc).__name__
+            if (isinstance(exc, (TimeoutError, urllib.error.URLError, ConnectionError))
+                    and not isinstance(exc, urllib.error.HTTPError)
+                    and not getattr(exc, '_quaber_connection_attempt_recorded', False)
+                    and not getattr(exc.__cause__, '_quaber_connection_attempt_recorded', False)):
+                self.request_policy.mark_unresponsive(cluster_id)
+            raise
+        finally:
+            if started is not None:
+                trace.request(cluster_id, method.upper() if isinstance(method, str) else str(method),
+                              path, started, outcome)
+
+    def _request_scheduled(self, cluster_id: str, path: str, method: str = "GET", payload: dict | None = None, text: bool = False, max_bytes: int | None = 4 * 1024 * 1024, _retried=False, content_type="application/json", *, sink=None, budget=30, permit=None):
         if not isinstance(method, str):
             raise ValueError('An explicit HTTP method is required.')
         method = method.upper()
@@ -185,7 +206,17 @@ class Kubernetes:
         if gate is not None and not identity_review:
             from .auth_queue import connection_lock
             while True:
-                gate.ensure(self,cluster_id)
+                trace = getattr(self, 'speed_trace', None)
+                gate_started = (time.monotonic() if trace is not None and trace.enabled
+                                and not gate.matches(self, cluster_id) else None)
+                try:
+                    gate.ensure(self, cluster_id)
+                except BaseException as exc:
+                    if gate_started is not None:
+                        trace.duration(cluster_id, 'проверка сохранённой авторизации', gate_started, type(exc).__name__)
+                    raise
+                if gate_started is not None:
+                    trace.duration(cluster_id, 'проверка сохранённой авторизации', gate_started)
                 with connection_lock(self.store,cluster_id).read():
                     if not gate.matches(self,cluster_id):continue
                     reset=_transport_binding.set(getattr(self,'transport_mode','proxy'))
@@ -227,12 +258,16 @@ class Kubernetes:
                 raise MonitoringCancelled('Credentials changed before physical dispatch.')
         policy = self.request_policy
         policy.bind_endpoint(cluster_id, self.cluster(cluster_id).get('server', ''))
+        trace = getattr(self, 'speed_trace', None)
+        slot_started = time.monotonic() if trace is not None and trace.enabled else None
         try:
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)
             full_log = urllib.parse.urlsplit(req.full_url).path.endswith('/log') and 'tailLines' not in query
             heavy = full_log or any(part in req.full_url for part in ('/proxy/stats/summary', '/proxy/metrics/cadvisor', '/api/v1/query_range'))
             with policy.slot(cluster_id, check, monitor=not is_resource_write(req.get_method(), req.selector),
                              long_download=full_log, heavy=heavy) as generation:
+                if slot_started is not None:
+                    trace.duration(cluster_id, 'ожидание слота и лимита запросов', slot_started)
                 check()
                 try:
                     check()
@@ -245,7 +280,12 @@ class Kubernetes:
                         policy.stats['canceled'] += 1
                     raise
                 policy.dispatched(cluster_id)
-                with (self.opener if opener is None else opener).open(req, timeout=10) as response:
+                network_started = time.monotonic() if slot_started is not None else None
+                timeout = getattr(self, 'response_timeout', 10)
+                with (self.opener if opener is None else opener).open(req, timeout=timeout) as response:
+                    if network_started is not None:
+                        trace.duration(cluster_id, 'HTTP: ответные заголовки', network_started,
+                                       str(getattr(response, 'status', 200)))
                     policy.status(getattr(response, 'status', 200))
                     if permit is not None and not dry_run:
                         permit.state = 'accepted'
@@ -295,7 +335,7 @@ class Kubernetes:
             if monitoring is not None:
                 monitoring.check()
             with self._dispatch(cluster_id, req, permit, **({'opener': opener} if opener is not None else {})) as response:
-                deadline = time.monotonic()+budget
+                deadline = time.monotonic() + max(budget, getattr(self, 'response_timeout', 10))
                 chunks, size = [], 0
                 while True:
                     if monitoring is not None:
@@ -372,6 +412,11 @@ class Kubernetes:
                 self._block_reads(cluster_id, cluster)
                 raise AuthorizationRequired(f"Кластер {cluster['name']} отклонил повторный вход. Введите пароль.") from None
             if exc.code == 403:
+                callback = getattr(self, 'access_profile_recheck', None)
+                if (callback is not None
+                        and not urllib.parse.urlsplit(path).path.startswith((
+                            '/apis/authorization.k8s.io/', '/apis/authentication.k8s.io/'))):
+                    callback(cluster_id)
                 if is_resource_write(method, path) and self.access_denied:
                     self.access_denied(cluster_id, method, path)
                 raise PermissionError(f"Kubernetes запретил {'изменение' if is_resource_write(method, path) else 'доступ'} (403): {detail[:500]}") from exc
@@ -396,7 +441,9 @@ class Kubernetes:
             if method == 'GET' and callable(getattr(getattr(self, 'monitoring', None), 'record_read', None)):
                 from .request_policy import credentials_revision
                 self.monitoring.record_read(cluster_id, path, 0, credentials_revision(cluster))
-            raise ConnectionError(f"Не удалось связаться с Kubernetes: {exc.reason}") from exc
+            failure = ConnectionError(f"Не удалось связаться с Kubernetes: {exc.reason}")
+            failure._quaber_connection_attempt_recorded = getattr(exc, '_quaber_connection_attempt_recorded', False)
+            raise failure from exc
 
     def is_cluster_administrator(self, cluster_id):
         review = self.request(cluster_id, "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", "POST", {
@@ -527,6 +574,8 @@ class Kubernetes:
 
     def all_namespace_resources(self, cluster_id, kind):
         if kind not in AGGREGATE_KINDS: raise ValueError('Unsupported aggregate collection.')
+        if self.cluster(cluster_id).get('communalCluster'):
+            raise AggregateListForbidden('Communal cluster uses namespace-scoped LIST only.')
         base, plural = GVR[kind]
         from .request_policy import credentials_revision
         key = (cluster_id, credentials_revision(self.cluster(cluster_id)), kind)

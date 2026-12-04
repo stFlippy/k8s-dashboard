@@ -87,7 +87,6 @@ class ReportTests(unittest.TestCase):
             window = MainWindow(UserStore(root/"UserData"), root)
             try:
                 window.timer.stop()
-                window.auth_timer.stop()
                 QTest.qWait(20)
                 window.store.clusters = lambda: [dict(id="c", name="Fixture", enabled=True)]
                 window.snapshot = {"c": {"name": "Fixture", "namespaces": {"ns": {

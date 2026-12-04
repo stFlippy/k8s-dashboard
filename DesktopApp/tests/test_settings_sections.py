@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from unittest.mock import patch
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QDialog, QLineEdit, QSpinBox, QComboBox
+from PyQt5.QtWidgets import QCheckBox, QDialog, QLineEdit, QSpinBox, QComboBox
 from quaber.cluster_workers import ClusterWorkers, configure_cluster_threads, configured_threads
 from quaber.request_policy import RequestPolicy, LIMITS
 from quaber.matrix_presentation import condition_tooltip
@@ -31,10 +31,29 @@ class SettingsTests(ShellFixture, unittest.TestCase):
             self.assertEqual(dialog.sections.count(),4)
             self.assertIsNone(dialog.findChild(QSpinBox,'clusterIoThreads'))
             self.assertIsNotNone(dialog.findChild(QComboBox,'apiTransport'))
+            speed = dialog.findChild(QCheckBox, 'speedMeasurement')
+            self.assertIsNotNone(speed)
+            self.assertFalse(speed.isChecked())
+            minimum = dialog.findChild(QSpinBox, 'speedMinimumMs')
+            self.assertIsNotNone(minimum)
+            self.assertEqual(minimum.suffix(), '')
+            self.assertFalse(minimum.isEnabled())
+            speed.setChecked(True)
+            self.assertTrue(self.window.speed_trace.enabled)
+            self.assertTrue(minimum.isEnabled())
+            minimum.setValue(75)
+            self.assertEqual(self.window.speed_trace.min_duration_ms, 75)
+            skip_arithmetic = dialog.findChild(QCheckBox, 'disableAdminArithmetic')
+            self.assertFalse(skip_arithmetic.isChecked())
+            skip_arithmetic.setChecked(True)
+            self.assertTrue(self.window.preferences['disable_admin_arithmetic'])
             dialog.accept();return QDialog.Accepted
         with patch('quaber.ui.run_dialog',side_effect=inspect):self.window.clusters_dialog()
         QTest.qWait(250)
         self.assertEqual(self.window.store.preferences()['cluster_parallelism'],4)
+        self.assertTrue(self.window.store.preferences()['speed_measurement'])
+        self.assertEqual(self.window.store.preferences()['speed_min_ms'], 75)
+        self.assertTrue(self.window.store.preferences()['disable_admin_arithmetic'])
         from quaber.ui import MainWindow
         from quaber.shutdown import release_window
         with patch.object(MainWindow,'refresh'),patch.object(MainWindow,'_prompt_expired_login'),patch.object(MainWindow,'_load_initial_matrix'):
@@ -42,6 +61,9 @@ class SettingsTests(ShellFixture, unittest.TestCase):
         try:
             self.assertEqual(configured_threads(reopened.api),4)
             self.assertEqual(reopened.api.request_policy.limits.cluster_rate,4)
+            self.assertTrue(reopened.speed_trace.enabled)
+            self.assertEqual(reopened.speed_trace.min_duration_ms, 75)
+            self.assertTrue(reopened.preferences['disable_admin_arithmetic'])
             self.assertFalse(getattr(reopened,'_debug_tools_unlocked',False))
         finally:
             reopened.close();reopened._cleanup_thread.join(5);release_window(reopened);self.app.processEvents()

@@ -33,7 +33,7 @@ def verify_clean_payload(root, paths):
         raise RuntimeError(f'Unexpected release folders/resources: {unwanted}')
 
 
-def verify(root, report, profile):
+def verify(root, report, profile, *, archive_enabled=True):
     import pefile
     from policy import HERE, PROFILES, runtime_resources
     paths = {p.relative_to(root).as_posix(): p for p in root.rglob('*') if p.is_file()}
@@ -92,22 +92,26 @@ def verify(root, report, profile):
         writer.writeheader()
         writer.writerows(rows)
     archive = root.parent / f'Quaber-{profile}.zip'
-    with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for row in rows:
-            z.write(paths[row['path']], 'Quaber/' + row['path'])
-    # A clean path with spaces and Cyrillic also checks Unicode ZIP names.
-    with tempfile.TemporaryDirectory(prefix='Quaber проверка ') as temp:
-        with zipfile.ZipFile(archive) as z:
-            z.extractall(temp)
-        for row in rows:
-            if digest(Path(temp) / 'Quaber' / row['path']) != row['sha256']:
-                raise RuntimeError(f'ZIP roundtrip mismatch: {row["path"]}')
+    if archive_enabled:
+        with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+            for row in rows:
+                z.write(paths[row['path']], 'Quaber/' + row['path'])
+        # A clean path with spaces and Cyrillic also checks Unicode ZIP names.
+        with tempfile.TemporaryDirectory(prefix='Quaber проверка ') as temp:
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(temp)
+            for row in rows:
+                if digest(Path(temp) / 'Quaber' / row['path']) != row['sha256']:
+                    raise RuntimeError(f'ZIP roundtrip mismatch: {row["path"]}')
     result = {'profile': profile, 'bytes': sum(r['bytes'] for r in rows),
-              'zip_bytes': archive.stat().st_size, 'zip_sha256': digest(archive),
+              'zip_bytes': archive.stat().st_size if archive_enabled else None,
+              'zip_sha256': digest(archive) if archive_enabled else None,
               'excluded_directories': ['Addons', 'UserData'], 'files': len(rows),
-              'acceptance': 'candidate; functional/environment acceptance still required'}
+              'acceptance': 'candidate; functional/environment acceptance still required' if archive_enabled else 'not requested'}
     (report / 'size.json').write_text(json.dumps(result, indent=2))
     print(json.dumps(result, indent=2))
 
 if __name__ == '__main__':
-    verify(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
+    if len(sys.argv) not in (4, 5) or (len(sys.argv) == 5 and sys.argv[4] != '--no-archive'):
+        raise SystemExit('Usage: release_check.py <portable> <reports> <profile> [--no-archive]')
+    verify(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], archive_enabled=len(sys.argv) == 4)

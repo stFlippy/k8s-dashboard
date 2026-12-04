@@ -238,6 +238,8 @@ class ProxyManager:
             if proxy:
                 self._touch(cluster["id"], proxy)
                 return proxy.base_url
+            trace = getattr(self, 'speed_trace', None)
+            proxy_started = time.monotonic() if trace is not None and trace.enabled else None
             temporary = tempfile.TemporaryDirectory(prefix="quaber-proxy-")
             config = Path(temporary.name) / "config"
             config.write_text(credential, encoding="utf-8")
@@ -250,6 +252,8 @@ class ProxyManager:
                 process = start_process(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         text=True, encoding="utf-8", errors="replace", bufsize=1)
             except BaseException:
+                if proxy_started is not None:
+                    trace.duration(cluster['id'], 'запуск kubectl proxy', proxy_started, 'ошибка')
                 temporary.cleanup()
                 raise
             output: queue.Queue[str] = queue.Queue(maxsize=100)
@@ -285,9 +289,13 @@ class ProxyManager:
                         with self._lock:
                             self._proxies[cluster["id"]] = proxy
                         self._touch(cluster["id"], proxy)
+                        if proxy_started is not None:
+                            trace.duration(cluster['id'], 'запуск kubectl proxy', proxy_started)
                         return proxy.base_url
                 raise TimeoutError("kubectl proxy не запустился за 15 секунд.")
             except Exception:
+                if proxy_started is not None:
+                    trace.duration(cluster['id'], 'запуск kubectl proxy', proxy_started, 'ошибка')
                 self._stop(process, readers)
                 temporary.cleanup()
                 raise
@@ -314,7 +322,7 @@ class ProxyManager:
             return stdout, stderr
 
 
-def test_connection(executable: Path, store: UserStore, server: str, kubeconfig: str, *, transport_mode='proxy') -> int:
+def test_connection(executable: Path, store: UserStore, server: str, kubeconfig: str, *, transport_mode='proxy', verify_identity=False) -> int:
     """Exercise the selected transport without saving a candidate cluster."""
     proxy = ProxyManager(executable, store)
     temporary = {"id": str(uuid.uuid4()), "name": "candidate", "enabled": True,
@@ -329,6 +337,13 @@ def test_connection(executable: Path, store: UserStore, server: str, kubeconfig:
         api = Kubernetes(store, proxy, authorization=SimpleNamespace(renew=rejected, block=lambda *args: None))
         api.set_transport_mode(transport_mode)
         api.cluster = lambda identifier: temporary
+        if verify_identity:
+            from .identity_gate import WHOAMI
+            review = api.request(temporary['id'], WHOAMI, 'POST',
+                                 {'apiVersion': 'authentication.k8s.io/v1', 'kind': 'SelfSubjectReview'})
+            username = review.get('status', {}).get('userInfo', {}).get('username')
+            if not username or username == 'system:anonymous':
+                raise AuthorizationRequired('Проверка пользователя не подтвердила вход.')
         return len(api.namespaces(temporary['id']))
     finally:
         if api is not None: api.close()

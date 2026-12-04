@@ -1,6 +1,7 @@
 param(
     [string]$Interpreter = (Join-Path $PSScriptRoot '.venv-qt5\Scripts\python.exe'),
     [string]$OutputRoot = '',
+    [switch]$SkipArchive,
     [ValidateSet('baseline', 'minimal-candidate', 'conservative-candidate')]
     [string]$Profile = 'baseline'
 )
@@ -8,6 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $previousProfile = $env:QUABER_BUILD_PROFILE
 $previousReport = $env:QUABER_BUILD_REPORT
+$previousNoArchive = $env:QUABER_BUILD_NO_ARCHIVE
 Push-Location $PSScriptRoot
 try {
     $python = (Resolve-Path -LiteralPath $Interpreter -ErrorAction Stop).Path
@@ -28,6 +30,7 @@ try {
     New-Item -ItemType Directory -Path $reportRoot -Force | Out-Null
     $env:QUABER_BUILD_PROFILE = $Profile
     $env:QUABER_BUILD_REPORT = $reportRoot
+    $env:QUABER_BUILD_NO_ARCHIVE = if ($SkipArchive) { '1' } else { '0' }
     # Windows PowerShell treats native stderr as errors; PyInstaller logs there.
     $ErrorActionPreference = 'Continue'
     & $python -m PyInstaller --noconfirm --clean --distpath $OutputRoot --workpath $workRoot packaging/Quaber.spec *> (Join-Path $reportRoot 'pyinstaller.log')
@@ -55,12 +58,15 @@ try {
     if ($alternativeQt) { throw "Alternative Qt files entered the portable build: $($alternativeQt.FullName -join ', ')" }
     & $python release_manifest.py $portableRoot
     if ($LASTEXITCODE -ne 0) { throw 'Release inventory failed' }
-    & $python packaging/release_check.py $portableRoot $reportRoot $Profile
+    $releaseArgs = @($portableRoot, $reportRoot, $Profile)
+    if ($SkipArchive) { $releaseArgs += '--no-archive' }
+    & $python packaging/release_check.py @releaseArgs
     if ($LASTEXITCODE -ne 0) { throw 'Release verification/ZIP failed' }
     Write-Host "Portable files: $portableRoot"
     Write-Host 'Copy the folder to a new location; keep the existing UserData when updating.'
 } finally {
     $env:QUABER_BUILD_PROFILE = $previousProfile
     $env:QUABER_BUILD_REPORT = $previousReport
+    $env:QUABER_BUILD_NO_ARCHIVE = $previousNoArchive
     Pop-Location
 }

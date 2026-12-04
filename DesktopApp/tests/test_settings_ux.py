@@ -8,9 +8,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 from xml.etree import ElementTree as ET
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QPalette
-from PyQt5.QtWidgets import QApplication, QComboBox, QDialog, QLineEdit
+from PyQt5.QtCore import QEvent, QPoint, Qt
+from PyQt5.QtGui import QMouseEvent, QPalette
+from PyQt5.QtWidgets import QApplication, QComboBox, QDialog, QDialogButtonBox, QLabel, QLineEdit, QPushButton, QToolButton
 from quaber.connection_presentation import password_groups, login_color, TimeZonePicker
 from quaber.dump_export import export_dump
 from quaber.inventory import CSV_FIELDS
@@ -101,15 +101,7 @@ class SettingsWindowTests(ShellFixture, unittest.TestCase):
 
     def test_settings_group_order_dropdowns_and_row_double_click(self):
         self.prepare_connections()
-        edited = []
         def inspect(dialog):
-            if isinstance(dialog, ClusterDialog):
-                edited.append(dialog.cluster['id'])
-                dialog.show()
-                self.app.processEvents()
-                self.assertGreater(dialog.controller_timezone.y(), dialog.account.y())
-                dialog.reject()
-                return QDialog.Rejected
             dialog.show()
             self.app.processEvents()
             table = next(table for table in dialog.findChildren(ResourceList) if table.property('clusterSettings'))
@@ -126,12 +118,195 @@ class SettingsWindowTests(ShellFixture, unittest.TestCase):
             entry = table.topLevelItem(1)
             cid = entry.data(0, Qt.UserRole)
             table.setCurrentItem(entry)
-            table.cellDoubleClicked.emit(1, 1)
-            self.assertEqual(edited, [cid])
-            self.assertIsNotNone(table.itemWidget(entry, 3))
+            table.itemWidget(entry, 6).findChild(QToolButton).menu().actions()[0].trigger()
+            self.assertTrue(entry.isExpanded())
+            self.assertIsNotNone(table.itemWidget(entry.child(0), 0))
+            self.assertIsNotNone(table.itemWidget(entry, 6))
             dialog.accept()
             return QDialog.Accepted
         with patch('quaber.ui.run_dialog', side_effect=inspect): self.window.clusters_dialog()
+
+    def test_new_cluster_draft_stays_in_row_when_visiting_accounts(self):
+        def inspect(dialog):
+            dialog.show()
+            dialog.sections.setCurrentRow(2)
+            self.app.processEvents()
+            table = next(t for t in dialog.findChildren(ResourceList) if t.property('clusterSettings'))
+            add = dialog.findChild(QToolButton, 'addCluster')
+            self.assertEqual([a.text() for a in add.menu().actions()], ['По API', 'Из kubeconfig'])
+            add.menu().actions()[0].trigger()
+            self.app.processEvents()
+            self.assertEqual(table.rowCount(), 1)
+            entry = table.topLevelItem(0)
+            self.assertEqual(entry.text(0), 'cluster_1')
+            self.assertTrue(entry.isExpanded())
+            host = table.itemWidget(entry.child(0), 0)
+            self.assertIsNotNone(host)
+            editor = next(field for field in host.findChildren(QLineEdit) if field.placeholderText() == 'cluster_1')
+            editor.setText('my-lab')
+            manage = next(button for button in host.findChildren(QPushButton) if button.text() == 'Учётные записи…')
+            manage.click()
+            self.assertEqual(dialog.sections.currentRow(), 1)
+            dialog.sections.setCurrentRow(2)
+            self.assertEqual(editor.text(), 'my-lab')
+            from PyQt5.QtTest import QTest
+            QTest.qWait(250)  # PreferenceWriter persists drafts outside the GUI thread.
+            self.assertEqual(self.window.store.preferences()['cluster_drafts'][0]['entered_name'], 'my-lab')
+            dialog.accept()
+            return QDialog.Accepted
+        with patch('quaber.ui.run_dialog', side_effect=inspect):
+            self.window.clusters_dialog()
+
+    def test_accounts_use_inline_rows_and_one_editor_at_a_time(self):
+        self.window.preferences['theme'] = 'light'
+        self.window._apply_theme()
+        self.window.store.put_account('Admin', 'admin@example.test')
+        self.window.store.put_account('Editor', 'edit@example.test')
+        def inspect(dialog):
+            from PyQt5.QtTest import QTest
+            dialog.show()
+            self.assertEqual([dialog.sections.item(i).text() for i in range(3)],
+                             ['Общее', 'Учётные записи', 'Кластеры'])
+            dialog.sections.setCurrentRow(1)
+            self.app.processEvents()
+            table = next(t for t in dialog.findChildren(ResourceList) if t.objectName() == 'accountsTable')
+            self.assertEqual(table.rowCount(), 2)
+            entry = table.topLevelItem(0)
+            menu_holder = table.itemWidget(entry, 4)
+            menu_button = menu_holder.findChild(QToolButton)
+            self.assertIsNotNone(menu_button.menu())
+            self.assertLess(menu_button.width(), menu_button.height())
+            self.assertLessEqual(abs(menu_button.geometry().center().y() - menu_holder.rect().center().y()), 1)
+            rect = table.visualItemRect(entry)
+            QTest.mouseClick(table.viewport(), Qt.LeftButton,
+                             pos=QPoint(rect.left() + 55, rect.center().y()))
+            QTest.qWait(220)
+            self.assertTrue(entry.isExpanded())
+            self.assertGreater(table.itemWidget(entry.child(0), 0).height(), 100)
+            host = table.itemWidget(entry.child(0), 0)
+            buttons = host.findChild(QDialogButtonBox)
+            self.assertLessEqual(buttons.geometry().bottom() + 8, host.height())
+            status = next(label for label in host.findChildren(QLabel) if hasattr(label, 'contentChanged'))
+            self.assertFalse(status.isVisible())
+            status.setText('Ошибка проверки')
+            QTest.qWait(220)
+            self.assertTrue(status.isVisible())
+            self.assertLessEqual(buttons.geometry().bottom() + 8, host.height())
+            status.setText('')
+            QTest.qWait(220)
+            self.assertFalse(status.isVisible())
+            other = table.topLevelItem(1)
+            rect = table.visualItemRect(other)
+            QTest.mouseClick(table.viewport(), Qt.LeftButton,
+                             pos=QPoint(rect.left() + 55, rect.center().y()))
+            QTest.qWait(400)
+            self.assertFalse(entry.isExpanded())
+            self.assertTrue(other.isExpanded())
+            self.assertGreater(table.itemWidget(other.child(0), 0).height(), 100)
+            add = dialog.findChild(QPushButton, 'addAccount')
+            add.click()
+            self.app.processEvents()
+            self.assertEqual(table.rowCount(), 3)
+            draft = table.topLevelItem(2)
+            self.assertTrue(draft.isExpanded())
+            host = table.itemWidget(draft.child(0), 0)
+            fields = host.findChildren(QLineEdit)
+            name = next(field for field in fields if field.placeholderText() == 'account_1')
+            name.setText('Operator')
+            username = next(field for field in fields if field is not name and field.echoMode() == QLineEdit.Normal)
+            username.setText('operator@example.test')
+            self.assertEqual(draft.text(0), 'Operator')
+            host.findChild(QDialogButtonBox).button(QDialogButtonBox.Save).click()
+            self.assertEqual(table.rowCount(), 3)
+            self.assertIn('Operator', [table.topLevelItem(i).text(0) for i in range(3)])
+            saved = next(table.topLevelItem(i) for i in range(3) if table.topLevelItem(i).text(0) == 'Operator')
+            rect = table.visualItemRect(saved)
+            QTest.mouseClick(table.viewport(), Qt.LeftButton,
+                             pos=QPoint(rect.left() + 55, rect.center().y()))
+            QTest.qWait(220)
+            self.assertGreater(table.itemWidget(saved.child(0), 0).height(), 100)
+            dialog.accept()
+            return QDialog.Accepted
+        with patch('quaber.ui.run_dialog', side_effect=inspect):
+            self.window.clusters_dialog()
+        self.assertEqual({a['name'] for a in self.window.store.accounts()}, {'Admin', 'Editor', 'Operator'})
+
+    def test_connection_chevron_hover_click_and_scroll(self):
+        self.prepare_connections(14)
+        def inspect(dialog):
+            dialog.show()
+            dialog.sections.setCurrentRow(2)
+            self.app.processEvents()
+            table = next(t for t in dialog.findChildren(ResourceList) if t.property('clusterSettings'))
+            self.assertGreater(table.verticalScrollBar().maximum(), 0)
+            entry = table.topLevelItem(0)
+            menu_holder = table.itemWidget(entry, 6)
+            menu_button = menu_holder.findChild(QToolButton)
+            self.assertLess(menu_button.width(), menu_button.height())
+            self.assertLessEqual(abs(menu_button.geometry().center().y() - menu_holder.rect().center().y()), 1)
+            self.assertTrue(entry.icon(2).isNull())
+            rect = table.visualItemRect(entry)
+            point = QPoint(rect.left() - 10, rect.center().y())
+            from PyQt5.QtTest import QTest
+            QApplication.sendEvent(table.viewport(), QMouseEvent(QEvent.MouseMove, point,
+                Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+            self.assertIs(table._hovered_branch, entry)
+            QTest.mouseClick(table.viewport(), Qt.LeftButton, pos=point)
+            QTest.qWait(220)
+            self.assertTrue(entry.isExpanded())
+            host = table.itemWidget(entry.child(0), 0)
+            self.assertGreater(host.height(), 100)
+            self.assertLessEqual(host.findChild(QDialogButtonBox).geometry().bottom() + 8,
+                                 host.height())
+            self.assertTrue(host.findChild(QLineEdit).isVisible())
+            second = table.topLevelItem(1)
+            second_rect = table.visualItemRect(second)
+            QTest.mouseClick(table.viewport(), Qt.LeftButton,
+                pos=QPoint(second_rect.left() + 55, second_rect.center().y()))
+            import time
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and (entry.isExpanded() or not second.isExpanded()
+                    or table.itemWidget(second.child(0), 0).height() < 150):
+                QTest.qWait(20)
+            self.assertFalse(entry.isExpanded())
+            self.assertTrue(second.isExpanded())
+            self.assertGreater(table.itemWidget(second.child(0), 0).height(), 100)
+            self.assertIs(table.currentItem(), second)
+            QTest.qWait(230)
+            second_rect = table.visualItemRect(second)
+            QTest.mouseClick(table.viewport(), Qt.LeftButton,
+                pos=QPoint(second_rect.left() + 55, second_rect.center().y()))
+            QTest.qWait(220)
+            self.assertFalse(second.isExpanded())
+            dialog.accept()
+            return QDialog.Accepted
+        with patch('quaber.ui.run_dialog', side_effect=inspect):
+            self.window.clusters_dialog()
+
+    def test_general_resource_selection_persists_and_skips_disabled_types(self):
+        from quaber.fetch_plan import enabled_collections
+        def inspect(dialog):
+            dialog.show()
+            button = dialog.findChild(QPushButton, 'matrixResourceTypes')
+            self.assertIsNotNone(button)
+            self.assertEqual(dialog.pages.widget(0).layout().labelForField(button).text(), 'Объекты Kubernetes')
+            actions = {action.text(): action for action in button.menu().actions()}
+            self.assertTrue(actions['ReplicaSet'].isChecked())
+            self.assertFalse(actions['ReplicaSet'].isEnabled())
+            for name in ('DaemonSet', 'Job', 'CronJob'):
+                actions[name].trigger()
+            from PyQt5.QtTest import QTest
+            QTest.qWait(250)
+            selected = self.window.store.preferences()['matrix_resource_types']
+            self.assertNotIn('daemonset', selected)
+            self.assertNotIn('job', selected)
+            self.assertNotIn('cronjob', selected)
+            api = type('API', (), {'store': self.window.store})()
+            self.assertNotIn('daemonset', [kind for _, kind in enabled_collections(api)])
+            dialog.accept()
+            return QDialog.Accepted
+        with patch('quaber.ui.run_dialog', side_effect=inspect):
+            self.window.clusters_dialog()
 
     def test_report_label_choice_persists_without_polling(self):
         page = self.window.dumps_page
@@ -163,11 +338,9 @@ class VisibleClusterTests(unittest.TestCase):
     def test_counter_colors_change_immediately_with_theme(self):
         self.window._select_theme('light')
         self.assertIn('#005FB8', self.window.summary_label.text())
-        self.assertIn('#005FB8', self.window.workload_counters.text())
-        self.assertNotIn('<a ', self.window.workload_counters.text())
+        self.assertIn('Deployments', self.window.summary_label.toolTip())
         self.window._select_theme('dark')
         self.assertIn('#478FE8', self.window.summary_label.text())
-        self.assertIn('#478FE8', self.window.workload_counters.text())
 
     def test_disabled_stale_connection_is_neither_rendered_nor_counted(self):
         window = self.window

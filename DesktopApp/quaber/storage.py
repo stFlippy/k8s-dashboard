@@ -297,6 +297,7 @@ class UserStore:
                 for c in data['clusters']:
                     if c.get('accountId') == account['id']:
                         c.update(encryptedKubeconfig='', enabled=False, updatedAt=now())
+                        c.pop('accessProfile', None)
             data['accounts'] = [a for a in data['accounts'] if a['id'] != account['id']] + [account]
             self._write_json(self.clusters_file, data)
             return account
@@ -322,6 +323,20 @@ class UserStore:
                     for field in ('username','encryptedPassword','sharedPassword','accountName','accountRevision'):
                         record.pop(field, None)
             self._write_json(self.clusters_file, data)
+
+    def update_access_profile(self, identifier, expected_config, profile):
+        """Retain the last explicit rights check without overwriting changed credentials."""
+        if not isinstance(profile, dict):
+            raise ValueError('Некорректный результат проверки прав.')
+        with self._lock:
+            records = self.clusters()
+            current = next((record for record in records if record['id'] == identifier), None)
+            if current is None or current.get('encryptedKubeconfig') != expected_config:
+                return False
+            current['accessProfile'] = {'level': str(profile.get('level', 'Не определён'))[:80],
+                                        'detail': str(profile.get('detail', ''))[:4000]}
+            self.save_clusters(records)
+            return True
 
     def preferences(self) -> dict:
         with self._lock:
@@ -370,16 +385,18 @@ class UserStore:
     def put_cluster(self, name: str, server: str, username: str, kubeconfig: str | None, enabled: bool = True,
                     cluster_id: str | None = None, *, password: str | None = None,
                     remember_password: bool | None = None, kubectl_path: str | None = None, expected=None, shared_password=None,
-                    controller_timezone: str | None = None, unverified: bool = False, account_id=None) -> dict:
+                    controller_timezone: str | None = None, unverified: bool = False, account_id=None,
+                    communal_cluster: bool | None = None) -> dict:
         with self._lock:
             if expected is not None:
                 current = next((c for c in self.clusters() if c["id"] == cluster_id), None)
                 if current != expected:
                     raise ValueError("Кластер изменился во время входа. Откройте форму заново.")
             return self._put_cluster(name, server, username, kubeconfig, enabled, cluster_id,
-                                     password, remember_password, kubectl_path, shared_password, controller_timezone, unverified, account_id)
+                                     password, remember_password, kubectl_path, shared_password, controller_timezone, unverified, account_id,
+                                     communal_cluster)
 
-    def _put_cluster(self, name, server, username, kubeconfig, enabled, cluster_id, password, remember_password, kubectl_path, shared_password, controller_timezone=None, unverified=False, account_id=None):
+    def _put_cluster(self, name, server, username, kubeconfig, enabled, cluster_id, password, remember_password, kubectl_path, shared_password, controller_timezone=None, unverified=False, account_id=None, communal_cluster=None):
         name, username = name.strip(), username.strip()
         if not name or len(name) > 80 or any(ord(c) < 32 for c in name):
             raise ValueError("Имя кластера должно содержать от 1 до 80 символов без управляющих знаков.")
@@ -403,12 +420,15 @@ class UserStore:
         record = {"id": cluster_id or str(uuid.uuid4()), "name": name, "server": server, "username": username,
                   "enabled": bool(enabled), "encryptedKubeconfig": '' if unverified else self.encrypt(sanitize_kubeconfig(kubeconfig, server)) if kubeconfig else existing["encryptedKubeconfig"],
                   "createdAt": existing["createdAt"] if existing else now(), "updatedAt": now()}
+        record['communalCluster'] = bool((existing or {}).get('communalCluster') if communal_cluster is None else communal_cluster)
         binding = account_id or ((existing or {}).get('accountId') if (existing or {}).get('username') == username else None)
         if binding:
             account = next((a for a in self.accounts() if a['id'] == binding), None)
             if account is None or account['username'] != username: raise ValueError('Учётная запись подключения изменена.')
             record['accountId'] = binding
         same_identity = existing and server == existing["server"] and username == existing["username"]
+        if same_identity and existing.get('accountId') == binding and not unverified and existing.get('accessProfile'):
+            record['accessProfile'] = existing['accessProfile']
         zone = controller_timezone if controller_timezone is not None else (existing or {}).get('controllerTimeZone', '')
         record['controllerTimeZone'] = self._validate_controller_timezone(zone)
         record["authMode"] = "login" if password else (existing or {}).get("authMode", "login")

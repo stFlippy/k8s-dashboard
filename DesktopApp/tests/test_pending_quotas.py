@@ -67,7 +67,7 @@ class PendingQuotaTests(ShellFixture, unittest.TestCase):
         self.window.status_filters['Pending'].setChecked(False)
         self.window.render_matrix()
         self.assertEqual(self.window.status_filters['Pending'].text(), 'Pending  2')
-        self.assertEqual(label_text(self.window.summary_label), '2  Total Pods')
+        self.assertEqual(label_text(self.window.summary_label), '2  Total Objs')
         self.assertEqual(self.window.matrix.item(0, 1).text(), 'Скрыто: 2')
         self.assertIn('Pending: 2', self.window.matrix.item(0, 1).toolTip())
         self.assertEqual(self.window.matrix_data[(0, 1)][4], [])

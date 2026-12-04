@@ -98,7 +98,8 @@ class ShellActions(QObject):
             self.window.set_read_only(True)
 
     def mode_tooltip(self):
-        return ("Включить режим администратора: одно изменение или одна минута Terminal. Потребуется пример; права определяет Kubernetes."
+        challenge = '' if self.window.preferences.get('disable_admin_arithmetic', False) else ' Потребуется пример;'
+        return ("Включить режим администратора: одно изменение или одна минута Terminal."+challenge+" Права определяет Kubernetes."
                 if self.window.preferences.get("read_only", True) else
                 "Выключить режим администратора и отменить неотправленные изменения. Запущенные операции продолжаются.")
 
@@ -117,7 +118,7 @@ class ShellActions(QObject):
             return
         question = 'Разрешить изменения?'
         if confirm(self.window, "Разрешить изменения?",
-                   question, arithmetic=True):
+                   question, arithmetic=not self.window.preferences.get('disable_admin_arithmetic', False)):
             self.update_mode()
             self.window.admin_access.activate(target)
         else:
@@ -192,7 +193,7 @@ class ShellActions(QObject):
             "Наведите на значок: следующий запуск и обратный отсчёт. Нажмите: карточка CronJob.\n"
             "Зелёный — последний запуск успешен или выполняется; жёлтый — ожидание; красный — ошибка.\n"
             "Если пояс контроллера неизвестен: Настройки → кластер → Изменить → Часовой пояс.\n"
-            "Total Pods — основные Pod; Batch Pods и владельцы ресурсов указаны отдельно в скобках.")
+            "Total Objs — основные Pod; сведения о Batch Pod и владельцах доступны при наведении на счётчик.")
 
     def detach(self):
         if self._detached: return

@@ -251,7 +251,12 @@ class InventoryService(QObject):
         if any(s == 'PAUSED' for s in states): return 'Загрузка приостановлена. Возобновите мониторинг.'
         if any(s in ('CANCELLED','STALE_DELIVERY','REJECTED') for s in states):
             return 'Загрузка отменена или отложена. Повторите загрузку.'
-        if any(s == 'FAILED' for s in states): return 'Не удалось загрузить часть подключений. Повторите загрузку или проверьте настройки.'
+        if any(s == 'FAILED' for s in states):
+            names = {cluster['id']: cluster['name'] for cluster in self.clusters()}
+            failed = ', '.join(names.get(cid, cid) for cid in ids if self.state(cid) == 'FAILED')
+            available = any(state in ('READY', 'PARTIAL') for state in states)
+            return (f'Недоступны: {failed}. Данные остальных кластеров показаны.' if available else
+                    f'Не удалось загрузить: {failed}. Повторите загрузку или проверьте настройки.')
         if all(s == 'NOT_REQUESTED' for s in states): return 'Снимки ещё не запрошены. Повторите загрузку.'
         return ''
 

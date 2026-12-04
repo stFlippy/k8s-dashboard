@@ -123,7 +123,7 @@ class UITests(unittest.TestCase):
         self.assertNotIn("kubectlPath", cluster)
         self.assertEqual(self.store.preferences()["kubectl_path"], str(self.client.resolve()))
         self.assertEqual(self.store.saved_password(cluster), "fixture-private-password")
-        self.assertNotIn("fixture-private-password", self.store.clusters_file.read_text())
+        self.assertNotIn("fixture-private-password", self.store.clusters_file.read_text(encoding='utf-8'))
         edit = self.dialog(cluster)
         self.assertEqual(edit.account.currentData(), account['id'])
         self.assertFalse(hasattr(edit, 'password'))
@@ -289,13 +289,34 @@ class UITests(unittest.TestCase):
         QTest.qWait(30)
         cluster = self.store.put_cluster("Expired", "https://example.test:6443", "alice", CONFIG,
                                          password="saved-fixture-password", remember_password=True)
+        window._unauthorized_clusters.add(cluster['id'])
         with patch("quaber.authorization.locate_kubectl", return_value=self.client), patch("quaber.authorization.login", return_value=CONFIG) as login, patch("quaber.ui.LoginGroupsDialog") as form, patch.object(window, "refresh"), patch.object(window.api,'request',return_value={'status':{'userInfo':{'username':'alice'}}}) as whoami:
             window._prompt_expired_login()
             self.wait_for(lambda: not window._auth_busy)
             login.assert_called_once()
-            self.assertEqual(whoami.call_args.args[1],'/apis/authentication.k8s.io/v1/selfsubjectreviews')
+            whoami.assert_not_called()
             form.assert_not_called()
         self.assertNotEqual(self.store.clusters()[0]["encryptedKubeconfig"], cluster["encryptedKubeconfig"])
+        window.close()
+
+    def test_authorization_recovery_only_targets_signaled_cluster_without_poll_timer(self):
+        window = self.make_window()
+        self.addCleanup(window.deleteLater)
+        window.timer.stop()
+        self.assertFalse(hasattr(window, 'auth_timer'))
+        first = self.store.put_cluster('First', 'https://first.test:6443', 'alice',
+            CONFIG.replace('https://example.test:6443', 'https://first.test:6443'))
+        second = self.store.put_cluster('Second', 'https://second.test:6443', 'alice',
+            CONFIG.replace('https://example.test:6443', 'https://second.test:6443'))
+        with patch.object(window.api.identity_gate, 'ensure') as ensure, patch.object(window, 'refresh'):
+            window._prompt_expired_login()
+            self.assertFalse(window._auth_busy)
+            ensure.assert_not_called()
+            window._unauthorized_clusters.add(second['id'])
+            window._prompt_expired_login()
+            self.wait_for(lambda: not window._auth_busy)
+            ensure.assert_called_once_with(window.api, second['id'])
+            self.assertNotIn(first['id'], window._unauthorized_clusters)
         window.close()
 
     def test_missing_password_prompts_once_and_cancel_does_not_loop(self):
@@ -303,7 +324,8 @@ class UITests(unittest.TestCase):
         self.addCleanup(window.deleteLater)
         window.timer.stop()
         QTest.qWait(30)
-        self.store.put_cluster("Expired", "https://example.test:6443", "alice", CONFIG)
+        cluster = self.store.put_cluster("Expired", "https://example.test:6443", "alice", CONFIG)
+        window._unauthorized_clusters.add(cluster['id'])
         with patch("quaber.ui.LoginGroupsDialog") as form, patch("quaber.authorization.login") as login, patch.object(window, "refresh"):
             form.return_value.exec.return_value = QDialog.DialogCode.Rejected
             window._prompt_expired_login()
@@ -444,10 +466,10 @@ class UITests(unittest.TestCase):
         window.render_matrix()  # Discover objects before the operator hides an existing row.
         window.views.active["selectedDeployments"] = ["first"]
         window.render_matrix()
-        self.assertEqual(label_text(window.summary_label), "1  Total Pods")
+        self.assertEqual(label_text(window.summary_label), "1  Total Objs")
         self.assertEqual(window.status_filters["Running"].text(), "Running  1")
         window.status_filters["Running"].setChecked(False)
-        self.assertEqual(label_text(window.summary_label), "1  Total Pods")
+        self.assertEqual(label_text(window.summary_label), "1  Total Objs")
         self.assertEqual(window.status_filters["Running"].text(), "Running  1")
         window.close()
 

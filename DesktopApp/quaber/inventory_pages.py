@@ -447,7 +447,6 @@ class VersionsPage(InventoryPage):
         self.namespaces.update_choices(all_scopes)
         scopes = [scope for scope in all_scopes if scope["scope_id"] in self.namespaces.ids()]
         waiting = self.waiting()
-        unresolved = any(snapshot["namespace_count"] is None for snapshot in snapshots)
         self.available_labels = sorted({key for scope in all_scopes for record in scope["records"] for key in record["labels"] if key != APP_LABEL})
         keys = self.label_keys or []
         self.labels_button.setText(f"Labels: {len(keys)} ▾")
@@ -461,31 +460,35 @@ class VersionsPage(InventoryPage):
             self._legend_colors = colors
         self.table.set_empty_text("Выберите неймспейсы и метки для сравнения" if not scopes or not keys else
                                   "В выбранных namespace нет микросервисов с меткой app.kubernetes.io/name.")
-        revision = (tuple(keys), tuple(scope['scope_name'] for scope in scopes), rows, waiting, unresolved, bool(self.available_labels), colors)
+        revision = (tuple(keys), tuple(scope['scope_name'] for scope in scopes), rows, waiting, bool(self.available_labels), colors)
         if revision != getattr(self, '_table_revision', None):
-            self._render_comparison(scopes, rows, keys, colors, waiting, unresolved)
+            self._render_comparison(scopes, rows, keys, colors, waiting)
             self._table_revision = revision
         different = sum(data["status"] in ("Различается", "Отсутствует") for data in rows)
         errors = [f"{snapshot['cluster_name']}: {error}" for snapshot in snapshots for error in snapshot["errors"]]
+        scope_errors = [error for scope in scopes for error in scope['errors']]
+        unavailable = [cluster['name'] for cluster in self.selected_clusters()
+                       if self.service.state(cluster['id']) == 'FAILED']
         status = ("Чтение снимков…" if waiting else
                   "" if not scopes else
                   "Выберите неймспейсы и метки для сравнения" if not scopes or not keys else
                   f"Сопоставление: {APP_LABEL} · сервисов: {len(rows)} · различий: {different} · без метки приложения: {len(skipped)}" +
                   f" · namespace: {len(scopes)}"+
                   (" · выберите минимум два namespace" if len(scopes) < 2 else "")+
-                  (f" · ошибок чтения: {len(errors)}; данные неполные" if errors else ""))
+                  (f" · ошибки выбранных namespace: {len(scope_errors)}" if scope_errors else "")+
+                  (f" · недоступны: {', '.join(unavailable)}" if unavailable else ""))
         state_text = self.service.status_text([cluster['id'] for cluster in self.selected_clusters()])
-        self.status.setText(state_text or status)
+        self.status.setText(status if scopes and keys and not waiting else state_text or status)
         self.status.setToolTip("\n".join(errors+skipped)+'\n'+self.service.diagnostics([cluster['id'] for cluster in self.selected_clusters()]))
         self.table.resizeColumnsToContents()
 
-    def _render_comparison(self, scopes, rows, keys, colors, waiting, unresolved):
+    def _render_comparison(self, scopes, rows, keys, colors, waiting):
         self.table.setColumnCount(len(scopes)+1)
         self.table.setHorizontalHeaderLabels(["Микросервис"]+[scope["scope_name"] for scope in scopes])
         self.table.setRowCount(len(rows))
         for row, data in enumerate(rows):
             self.table.setItem(row, 0, cell(data["service"], f"{APP_LABEL}={data['service']}"))
-            state = "Неполные данные" if waiting or unresolved else "Нет меток версий" if not keys and not self.available_labels else data["status"]
+            state = "Неполные данные" if waiting else "Нет меток версий" if not keys and not self.available_labels else data["status"]
             service = self.table.item(row, 0)
             service.setToolTip(str(service.data(Qt.ItemDataRole.ToolTipRole) or "") + "\n" + state + ": " + COMPARISON_DETAILS[state])
             service.setData(Qt.ItemDataRole.UserRole, state)
@@ -497,7 +500,7 @@ class VersionsPage(InventoryPage):
                 for column in range(self.table.columnCount()):
                     item = self.table.item(row, column)
                     item.setData(Qt.ItemDataRole.ForegroundRole, QColor(colors[tone]))
-            if not waiting and not unresolved:
+            if not waiting:
                 line_colors = [colors["match"] if data["label_statuses"][key] == "Совпадает" else
                                colors["different"] if data["label_statuses"][key] in ("Различается", "Отсутствует") else "" for key in keys]
                 for column in range(1, self.table.columnCount()):

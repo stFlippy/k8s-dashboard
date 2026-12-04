@@ -203,7 +203,6 @@ class ShellFixture:
             self.window = MainWindow(store, Path(self.temp.name))
             self.addCleanup(self.cleanup_window)
             self.window.timer.stop()
-            self.window.auth_timer.stop()
             self.app.processEvents()
         self.window.refresh = Mock()
         self.window._prompt_expired_login = Mock()
@@ -473,6 +472,19 @@ class ShellUXTests(ShellFixture, unittest.TestCase):
             self.assertTrue(confirm(self.window, "Разблокировать", "Продолжить?", arithmetic=True))
             maths.assert_called_once()
 
+    def test_debug_option_skips_only_the_admin_arithmetic_challenge(self):
+        target = object()
+        with patch.object(self.window.admin_access, 'target', return_value=target), \
+             patch.object(self.window.admin_access, 'activate') as activate, \
+             patch.object(self.window.shell_actions, 'update_mode'), \
+             patch('quaber.ui.confirm', return_value=True) as confirm:
+            self.window.shell_actions.toggle_mode()
+            self.assertTrue(confirm.call_args.kwargs['arithmetic'])
+            self.window.preferences['disable_admin_arithmetic'] = True
+            self.window.shell_actions.toggle_mode()
+            self.assertFalse(confirm.call_args.kwargs['arithmetic'])
+            self.assertEqual(activate.call_count, 2)
+
     def test_log_refresh_button_removed_and_brand_assets_are_loaded(self):
         from PyQt5.QtWidgets import QLabel
         panel = self.open_panel("pod")
@@ -592,8 +604,8 @@ class ShellUXTests(ShellFixture, unittest.TestCase):
                             pos=QPoint(rect.center().x(), rect.top()+matrix.GROUP_HEIGHT+12))
             opened.assert_called_once_with("c", "pod", "ns", "app-pod", expected_uid=self.pod["metadata"]["uid"])
 
-    def test_settings_sections_keep_connection_controls_above_list(self):
-        from PyQt5.QtWidgets import QPushButton, QWidget
+    def test_settings_sections_keep_add_button_below_scrollable_connections(self):
+        from PyQt5.QtWidgets import QToolButton, QWidget
         from quaber.resource_list import ResourceList
         def inspect(dialog):
             dialog.show()
@@ -602,8 +614,9 @@ class ShellUXTests(ShellFixture, unittest.TestCase):
             clusters = dialog.findChild(QWidget, "settingsClusters")
             general = dialog.findChild(QWidget, "settingsGeneral")
             table = clusters.findChild(ResourceList)
-            button = next(b for b in clusters.findChildren(QPushButton) if b.text().startswith("Добавить"))
-            self.assertLess(button.mapTo(dialog, QPoint()).y(), table.mapTo(dialog, QPoint()).y())
+            button = clusters.findChild(QToolButton, 'addCluster')
+            self.assertIsNotNone(button)
+            self.assertGreater(button.mapTo(dialog, QPoint()).y(), table.mapTo(dialog, QPoint()).y())
             self.assertTrue(clusters.isVisible())
             self.assertFalse(general.isVisible())
             dialog.sections.setCurrentRow(0)
@@ -975,6 +988,8 @@ class ShellUXTests(ShellFixture, unittest.TestCase):
         self.window.refresh_matrix()
         self.wait()
         scope = self.window.snapshot[record["id"]]["namespaces"]["ns"]
+        self.assertTrue(self.window.snapshot[record["id"]]["_read_success"])
+        self.assertEqual(self.window.cluster_alert_text.text(), '')
         self.assertEqual(scope["pods"], [self.pod])
         self.assertFalse(scope["_stale"])
         self.assertIn("statefulset", scope["_type_errors"])

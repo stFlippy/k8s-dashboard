@@ -675,11 +675,11 @@ def pod_marker_style(pod, deploy_mode=False):
     from .matrix_presentation import PodVisual
     if isinstance(pod, PodVisual):
         recent = pod.recent and pod.status == 'Running' and not pod.stale and not deploy_mode
-        return (COLORS["Unknown"] if pod.stale else COLORS["Restart"] if recent
+        return (COLORS["Restart"] if recent
                 else COLORS.get(pod.status, COLORS["Unknown"])), recent
     status = pod_status(pod)
     if pod.get("_stale"):
-        return COLORS["Unknown"], False
+        return COLORS.get(status, COLORS["Unknown"]), False
     recent = bool(pod.get("_recent")) and status == "Running" and not deploy_mode
     return COLORS["Restart"] if recent else COLORS.get(status, COLORS["Unknown"]), recent
 

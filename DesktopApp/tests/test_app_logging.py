@@ -7,7 +7,7 @@ import threading
 import unittest
 from pathlib import Path
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtWidgets import QApplication, QPushButton, QWidget
 from PyQt5.QtTest import QTest
 from quaber.app_logging import LogSession, SafeFormatter, register_secret, redact
 from quaber.log_panel import LogPanel
@@ -38,9 +38,12 @@ class AppLoggingTests(unittest.TestCase):
                     for secret in ("credential with spaces", "opaque-access-token", "example-access-token"):
                         self.assertNotIn(secret, text)
                 before = (Path(temporary)/"logs/quaber.log").read_text(encoding="utf-8")
-                panel.clear()
+                panel.findChild(QPushButton, "clearApplicationLog").click()
                 self.assertEqual(panel.output.toPlainText(), "")
                 self.assertEqual((Path(temporary)/"logs/quaber.log").read_text(encoding="utf-8"), before)
+                session.logger.info("after clear")
+                QTest.qWait(40)
+                self.assertIn("after clear", panel.output.toPlainText())
             finally:
                 session.close()
                 owner.deleteLater()

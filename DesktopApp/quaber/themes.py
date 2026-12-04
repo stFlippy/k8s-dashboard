@@ -156,6 +156,16 @@ def stylesheet(light=False):
     QWidget#sidebar[writeEnabled="true"] QPushButton#sideNav:checked {{ background:#891629; color:#FFFFFF; border-left-color:#FFFFFF; }}
     QLineEdit,QTextEdit,QPlainTextEdit,QComboBox,QSpinBox {{ color:{c['foreground']}; background:{c['input']}; border:1px solid {c['input_border']}; border-radius:5px; padding:4px 8px; selection-background-color:{c['selection']}; }}
     QLineEdit:focus,QPlainTextEdit:focus,QComboBox:focus {{ border-color:{c['accent']}; }}
+    QPushButton#matrixResourceTypes {{ color:{c['foreground']}; background:{c['input']}; border:1px solid {c['input_border']}; border-radius:5px; padding:4px 26px 4px 8px; text-align:left; }}
+    QPushButton#matrixResourceTypes:hover {{ border-color:{c['muted']}; }}
+    QPushButton#matrixResourceTypes::menu-indicator {{ image:url('{asset_dir}/down.svg'); subcontrol-origin:padding; subcontrol-position:center right; width:14px; height:14px; right:5px; }}
+    QToolButton#addCluster {{ color:{c['foreground']}; background:{c['sidebar']}; border:1px solid {c['input_border']}; border-radius:5px; padding:5px 26px 5px 10px; }}
+    QToolButton#addCluster:hover {{ background:{c['input']}; border-color:{c['muted']}; }}
+    QToolButton#addCluster::menu-indicator {{ image:url('{asset_dir}/down.svg'); subcontrol-origin:padding; subcontrol-position:center right; width:14px; height:14px; right:5px; }}
+    QToolButton#clusterRowMenu {{ color:{c['muted']}; background:transparent; border:0; border-radius:3px; font-size:21px; font-weight:700; padding:0; }}
+    QToolButton#clusterRowMenu:hover, QToolButton#clusterRowMenu:pressed {{ color:{c['foreground']}; background:{c['input']}; }}
+    QToolButton#clusterRowMenu::menu-indicator {{ image:none; width:0; }}
+    QWidget#clusterInlineEditor {{ background:{c['editor']}; border:0; }}
     QLineEdit#copyField {{ color:{c['foreground']}; padding:0 2px; border-radius:2px; selection-background-color:{c['accent'] if light else c['selection']}; selection-color:#FFFFFF; }}
     QPlainTextEdit#codeEditorText,QPlainTextEdit#codeLineNumbers,QPlainTextEdit#podLogs,QPlainTextEdit#podConsole,QPlainTextEdit#applicationLog {{ font-family:'{monospace}'; font-size:14px; }}
     QPlainTextEdit#podLogs {{ background:{c['panel']}; border-color:{c['border']}; padding:8px; }}
@@ -166,12 +176,13 @@ def stylesheet(light=False):
     QHeaderView::section {{ background:{c['sidebar']}; color:{c['foreground']}; border:1px solid {c['border']}; padding:6px; font-weight:700; }}
     QTableView::item:selected {{ background:{c['selection']}; color:{c['foreground']}; }}
     QTableView#frozenDeployment {{ background:{c['sidebar']}; border-right:1px solid {c['input_border']}; font-weight:600; }}
-    QAbstractItemView#resourceList {{ background:{c['editor']}; alternate-background-color:{c['sidebar']}; border:0; outline:0; }}
-    QAbstractItemView#resourceList::item {{ padding:9px 12px; border:0; border-bottom:1px solid {c['border']}; min-height:22px; }}
-    QAbstractItemView#resourceList::item:hover {{ background:{'#D9E8FA' if light else '#263C56'}; }}
+    QAbstractItemView#resourceList, QAbstractItemView#accountsTable {{ background:{c['editor']}; alternate-background-color:{c['sidebar']}; border:0; outline:0; }}
+    QAbstractItemView#resourceList::item, QAbstractItemView#accountsTable::item {{ padding:9px 12px; border:0; border-bottom:1px solid {c['border']}; min-height:22px; }}
+    QAbstractItemView#resourceList::item:hover, QAbstractItemView#accountsTable::item:hover {{ background:{'#D9E8FA' if light else '#263C56'}; }}
     QAbstractItemView#resourceList::item:selected, QAbstractItemView#resourceList::item:selected:hover,
-    QAbstractItemView#resourceList::item:selected:!active {{ background:{c['accent'] if light else c['selection']}; color:#FFFFFF; border-bottom-color:{c['accent']}; }}
-    QAbstractItemView#resourceList QHeaderView::section {{ text-align:left; padding:10px 12px; border:0; border-bottom:1px solid {c['border']}; color:{c['muted']}; font-weight:400; }}
+    QAbstractItemView#resourceList::item:selected:!active, QAbstractItemView#accountsTable::item:selected,
+    QAbstractItemView#accountsTable::item:selected:hover, QAbstractItemView#accountsTable::item:selected:!active {{ background:{c['accent'] if light else c['selection']}; color:#FFFFFF; border-bottom-color:{c['border']}; }}
+    QAbstractItemView#resourceList QHeaderView::section, QAbstractItemView#accountsTable QHeaderView::section {{ text-align:left; padding:10px 12px; border:0; border-bottom:1px solid {c['border']}; color:{c['muted']}; font-weight:400; }}
     QFrame#quotaCard {{ background:{c['sidebar']}; border:1px solid {c['border']}; border-radius:5px; }}
     QFrame#quotaCard QLabel {{ background:transparent; border:0; }}
     QLabel#sectionTitle {{ font-size:17px; font-weight:700; color:{c['foreground']}; padding:3px 0 6px; }}
@@ -204,7 +215,6 @@ def stylesheet(light=False):
     QCheckBox#statusFilter[status="Unknown"] {{ border-left:1px solid {c['border']}; }}
     QLabel#lastUpdated {{ color:{c['muted']}; font-size:12px; }}
     QLabel#totalCounter {{ font-weight:600; padding:6px; }}
-    QLabel#workloadCounter {{ font-weight:600; }}
     QWidget#resourceHeader,QWidget#resourceContext {{ background:{c['sidebar']}; border-bottom:1px solid {c['border']}; }}
     QWidget#resourceContext QLabel,QWidget#resourceHeader QLabel {{ background:transparent; }}
     QWidget#resourceContext QWidget#resourceContextField {{ background:transparent; }}
@@ -236,6 +246,9 @@ def stylesheet(light=False):
     QWidget#logTitlebar QPushButton {{ background:transparent; border:0; padding:3px 8px; }}
     QWidget#logTitlebar QPushButton:checked {{ color:{c['accent']}; }}
     QStatusBar {{ background:{c['sidebar']}; border-top:1px solid {c['border']}; }}
+    QWidget#clusterUnavailableBanner QLabel {{ color:#FFFFFF; background:transparent; }}
+    QWidget#inactiveStartupBanner {{ background:{'#FFF2D6' if light else '#40351E'}; border-top:1px solid {c['border']}; }}
+    QWidget#inactiveStartupBanner QLabel {{ color:{c['foreground']}; background:transparent; }}
     QStatusBar QLabel, QStatusBar QToolButton {{ background:transparent; border:0; }}
     QSplitter::handle {{ background:{c['border']}; }}
     QSplitter::handle:hover {{ background:{c['accent']}; }}

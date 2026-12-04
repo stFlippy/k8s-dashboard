@@ -37,6 +37,10 @@ class MatrixController:
         generation = _ui_view._matrix_generation
         from .fetch_plan import FetchPlan
         plan = FetchPlan.capture(clusters, _ui_view.views.active, generation)
+        trace = getattr(_ui_view, 'speed_trace', None)
+        if trace is not None and trace.enabled:
+            for cluster in plan.clusters:
+                trace.begin_cluster(cluster.identifier, cluster.label, generation)
         _ui_view._matrix_requested_scope = _ui_view._view_network_scope()
         _ui_view._matrix_cancel = matrix_cancel = threading.Event()
         initial = not any((cluster.get('namespaces') for cluster in _ui_view.snapshot.values()))
@@ -60,8 +64,9 @@ class MatrixController:
             return False
 
         def load():
-            from .fetch_plan import collect_cluster
+            from .fetch_plan import ScopeProgress, collect_cluster
             from .monitoring import MonitoringCancelled
+            from .monitoring import _read_token
             snapshot, failures = ({}, [])
 
             def cluster_data(cluster):
@@ -76,7 +81,10 @@ class MatrixController:
                     for scope in scopes.values():
                         scope['_stale'] = True
                         scope['_error'] = str(exc)
-                    value, problems = ({'name': cluster.label, 'namespaces': scopes}, [f'{cluster.label}: {exc}'])
+                    value, problems = ({'name': cluster.label, 'namespaces': scopes,
+                                        '_read_success': False}, [f'{cluster.label}: {exc}'])
+                for namespace, scope in value['namespaces'].items():
+                    progress_signal.emit(ScopeProgress(plan, cluster, namespace, _read_token.get(), copy.deepcopy(scope)))
                 return (cluster.identifier, value, problems)
             with ThreadPoolExecutor(max_workers=max(1, min(32, len(plan.clusters)))) as executor:
                 for identifier, value, problems in executor.map(bind_read(cluster_data), plan.clusters):
@@ -92,6 +100,14 @@ class MatrixController:
             _ui_view.loading_matrix = False
             _ui_view.matrix_paint_timer.stop()
             _ui_view.snapshot, failures = result
+            for cluster in plan.clusters:
+                value = _ui_view.snapshot.get(cluster.identifier, {})
+                if value.get('_read_success', True):
+                    _ui_view._cluster_data_failures.pop(cluster.identifier, None)
+                else:
+                    counts = _ui_view._cluster_data_failures
+                    counts[cluster.identifier] = counts.get(cluster.identifier, 0) + 1
+            _ui_view._sync_cluster_alerts()
             for message in failures:
                 from .app_logging import log_problem
                 log_problem('matrix', message)
@@ -105,6 +121,7 @@ class MatrixController:
                 details += f'\nЕщё ошибок: {len(failures) - 20}'
             _ui_view.last_updated.setToolTip((details + '\n' if failures else '') + f"Самый ранний успешный снимок выбранных областей: {observed or 'неизвестно'}.\n" + 'Повторное отображение кэша не меняет время снимка.')
             _ui_view.render_matrix()
+            _ui_view.trace_matrix_draw(plan, failures)
             _ui_view.statusBar().showMessage('; '.join(failures[:3]) if failures else 'Матрица обновлена')
             if getattr(_ui_view, '_matrix_manual_pending', False):
                 _ui_view.matrix_return_timer.start(0)
@@ -115,6 +132,17 @@ class MatrixController:
             if not plan_is_current():
                 return
             _ui_view.loading_matrix = False
+            for cluster in plan.clusters:
+                counts = _ui_view._cluster_data_failures
+                counts[cluster.identifier] = counts.get(cluster.identifier, 0) + 1
+                for scope in _ui_view.snapshot.get(cluster.identifier, {}).get('namespaces', {}).values():
+                    scope['_stale'] = True
+                    scope['_error'] = message
+            _ui_view._sync_cluster_alerts()
+            _ui_view.render_matrix()
+            if trace is not None and trace.enabled:
+                for cluster in plan.clusters:
+                    trace.finish_cluster(cluster.identifier, generation, 'ошибка загрузки')
             error(_ui_view, message)
             if getattr(_ui_view, '_matrix_manual_pending', False):
                 _ui_view.matrix_return_timer.start(0)
@@ -126,8 +154,14 @@ class MatrixController:
             if not plan_is_current():
                 return
             _ui_view.loading_matrix = False
+            if trace is not None and trace.enabled:
+                for cluster in plan.clusters:
+                    trace.finish_cluster(cluster.identifier, generation, 'отменено')
             if getattr(_ui_view, '_matrix_manual_pending', False):
                 _ui_view.matrix_return_timer.start(0)
         if _ui_view.background.submit(cancellable_read(load, matrix_cancel, _ui_view.monitoring.token()), done, failed, key='matrix-read', cancelled=cancelled) is False:
             _ui_view.loading_matrix = False
+            if trace is not None and trace.enabled:
+                for cluster in plan.clusters:
+                    trace.finish_cluster(cluster.identifier, generation, 'очередь занята')
             _ui_view.statusBar().showMessage('Обновление отложено: очередь чтения занята.', 5000)

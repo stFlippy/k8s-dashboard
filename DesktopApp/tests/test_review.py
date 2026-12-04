@@ -53,7 +53,6 @@ class ReviewTests(unittest.TestCase):
              patch.object(MainWindow,'_load_initial_matrix'):
             window = MainWindow(self.store, self.root)
         window.timer.stop()
-        window.auth_timer.stop()
         window.api = self.api
         window.proxy = self.proxy
         window._prompt_expired_login = lambda: None

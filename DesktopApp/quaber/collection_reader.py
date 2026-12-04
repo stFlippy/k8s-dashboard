@@ -1,6 +1,7 @@
 """One aggregate/scoped strategy shared by read-only screens."""
 from collections import defaultdict
 from dataclasses import dataclass
+import time
 from .authorization import AuthorizationRequired
 from .monitoring import MonitoringCancelled
 
@@ -77,9 +78,26 @@ class CollectionReader:
                 raise
             return CollectionPlan(names, False)
         selected = known if names is None else tuple(ns for ns in known if ns in names)
-        return CollectionPlan(selected, True, set(known).issubset(selected))
+        communal = bool(self.api.cluster(cluster_id).get('communalCluster'))
+        return CollectionPlan(selected, not communal, set(known).issubset(selected))
 
     def read(self, cluster_id, kind, plan):
+        trace = getattr(self.api, 'speed_trace', None)
+        started = time.monotonic() if trace is not None and trace.enabled else None
+        outcome = 'OK'
+        try:
+            result = self._read(cluster_id, kind, plan)
+            if result.errors:
+                outcome = f'ошибок: {len(result.errors)}'
+            return result
+        except BaseException as exc:
+            outcome = type(exc).__name__
+            raise
+        finally:
+            if started is not None:
+                trace.duration(cluster_id, f'сбор {kind}: {len(plan.namespaces)} namespace', started, outcome)
+
+    def _read(self, cluster_id, kind, plan):
         from .kubernetes import GVR, AggregateListForbidden
         groups, captured, errors = {}, {}, {}
         if not plan.namespaces:

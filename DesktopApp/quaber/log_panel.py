@@ -38,6 +38,10 @@ class LogPanel(QWidget):
         self.auto_scroll = QCheckBox("Автопрокрутка")
         self.auto_scroll.setChecked(True)
         row.addWidget(self.auto_scroll)
+        clear_button = QPushButton("Очистить")
+        clear_button.setObjectName("clearApplicationLog")
+        clear_button.clicked.connect(self.clear)
+        row.addWidget(clear_button)
         button = QPushButton("Сохранить…")
         button.clicked.connect(self.export)
         row.addWidget(button)
@@ -121,6 +125,7 @@ class LogPanel(QWidget):
 
     def clear(self):
         self.output.clear()
+        self.search_status.clear()
 
     def copy(self):
         QApplication.clipboard().setText(self.output.toPlainText())

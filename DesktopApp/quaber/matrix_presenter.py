@@ -1,5 +1,6 @@
 """Feature controller extracted from the desktop shell."""
 from __future__ import annotations
+import time
 
 
 class MatrixPresenter:
@@ -8,7 +9,7 @@ class MatrixPresenter:
 
     def render(self):
         _ui_view = self.view
-        from .ui import QColor, QFontMetrics, QRect, Qt, WORKLOAD_ORDER, datetime, empty_workload, html, index_scope, item, math, pod_status, recent_activity_deadline, timezone
+        from .ui import QColor, QFontMetrics, QRect, Qt, WORKLOAD_ORDER, datetime, empty_workload, index_scope, item, math, pod_status, recent_activity_deadline, timezone
         if not hasattr(_ui_view, 'snapshot'):
             return
         _ui_view._rendering_matrix = True
@@ -19,13 +20,19 @@ class MatrixPresenter:
             _ui_view.matrix.viewport().update()
         _ui_view._save_view_controls()
         view = _ui_view.views.active
+        from .fetch_plan import COLLECTIONS, required_collections
+        configured = _ui_view.preferences.get('matrix_resource_types')
+        selected_types = (required_collections(configured) if isinstance(configured, list)
+                          else {kind for _, kind in COLLECTIONS})
         enabled = {c['id'] for c in _ui_view.store.clusters() if c.get('enabled')}
         snapshot = {cid: data for cid, data in _ui_view.snapshot.items() if cid in enabled}
+        trace = getattr(_ui_view, 'speed_trace', None)
         from .resource_index import scope_revision, rebind_scope
         previous_indexes = getattr(_ui_view, '_scope_index_cache', {})
         next_indexes = {}
         all_indexes = {}
         for cid, cluster in snapshot.items():
+            indexed_at = time.monotonic() if trace is not None and trace.enabled else None
             for ns, scope in cluster['namespaces'].items():
                 key = (cid, ns)
                 revision = scope_revision(scope)
@@ -33,6 +40,8 @@ class MatrixPresenter:
                 index = rebind_scope(scope, cached[1]) if cached and cached[0] == revision else index_scope(scope)
                 next_indexes[key] = (revision, index)
                 all_indexes[key] = index
+            if indexed_at is not None:
+                trace.duration(cid, f'индексация {len(cluster["namespaces"])} namespace для матрицы', indexed_at)
         _ui_view._scope_index_cache = next_indexes
         if _ui_view.views.observe_scopes({'ClusterIds': enabled, 'Namespaces': {ns for cluster in snapshot.values() for ns in cluster['namespaces']}, 'Deployments': {name for entries, _ in all_indexes.values() for name in entries}}):
             _ui_view._save_preferences()
@@ -41,7 +50,9 @@ class MatrixPresenter:
         positions = {key: position for position, key in enumerate(order)}
         columns.sort(key=lambda col: positions.get(f'{col[0]}/{col[2]}', len(order)))
         scope_indexes = {(cid, ns): all_indexes[cid, ns] for cid, _, ns in columns}
-        row_kinds = {name: resource.get('kind', 'Deployment') for entries, _ in scope_indexes.values() for name, resource in entries.items()}
+        row_kinds = {name: resource.get('kind', 'Deployment') for entries, _ in scope_indexes.values()
+                     for name, resource in entries.items()
+                     if resource.get('kind', 'Deployment').lower() in selected_types}
         ranks = {kind: index for index, kind in enumerate(WORKLOAD_ORDER)}
         deployments = sorted(row_kinds, key=lambda name: (ranks.get(row_kinds[name], 99), name))
         if view.get('selectedDeployments') is not None:
@@ -105,7 +116,10 @@ class MatrixPresenter:
         workload_counts, batch_failed, batch_counts = (Counter(), Counter(), Counter())
         unavailable, stale_counts, issues = (set(), False, 0)
         for cid, _, ns in columns:
+            summarized_at = time.monotonic() if trace is not None and trace.enabled else None
             summary = scope_summary(_ui_view.snapshot[cid]['namespaces'][ns], scope_indexes[cid, ns], set(deployments), now)
+            if summarized_at is not None:
+                trace.duration(cid, f'подсчёт состояний {ns}', summarized_at)
             totals.update(summary['pods'])
             workload_counts.update(summary['workloads'])
             batch_failed.update(summary['batch_failed'])
@@ -113,6 +127,11 @@ class MatrixPresenter:
             unavailable.update(summary['unavailable'])
             stale_counts |= summary['stale']
             issues += summary['issues']
+        if 'pod' not in selected_types:
+            totals = Counter({status: 0 for status in PARTITIONS})
+            batch_counts.clear()
+        unavailable = {kind for kind in unavailable if kind.lower() in selected_types or
+                       kind == 'batch owner' and {'pod', 'job'} <= selected_types}
         total_pods = sum(totals.values())
         _ui_view.matrix_counts = {'pods': dict(totals), 'batch': dict(batch_counts), 'workloads': dict(workload_counts), 'issues': issues, 'stale': stale_counts, 'unavailable': sorted(unavailable)}
         for row, name in enumerate(deployments):
@@ -151,7 +170,7 @@ class MatrixPresenter:
                     status = pod_status(pod)
                     recent = recent_activity_deadline(pod, now) is not None and status == 'Running'
                     restarts = sum((c.get('restartCount', 0) for c in pod.get('status', {}).get('containerStatuses', [])))
-                    visuals.append(PodVisual((cluster_id, 'pod', namespace, meta.get('name', ''), meta.get('uid')), status, COLORS.get(status, COLORS['Unknown']), recent, stale, f"Name: {meta.get('name', '')}\nStatus: {status}\nRestarts: {restarts}\nCreated: {meta.get('creationTimestamp', '—')}"))
+                    visuals.append(PodVisual((cluster_id, 'pod', namespace, meta.get('name', ''), meta.get('uid')), status, COLORS.get(status, COLORS['Unknown']), recent, stale, f"Name: {meta.get('name', '')}\nStatus: {status}\nRestarts: {restarts}\nCreated: {meta.get('creationTimestamp', '—')}" + ('\nДанные не обновлены: показан предыдущий снимок.' if stale else '')))
                 key = (cluster_id, namespace, name)
                 if deployment.get('kind') == 'CronJob' and hasattr(_ui_view, 'schedules'):
                     visuals = [_ui_view.schedules.visual(cluster_id, namespace, deployment, resources)]
@@ -193,38 +212,41 @@ class MatrixPresenter:
             checkbox.setText(f"{('Error' if status == 'Failed' else status)}  {totals[status]}")
         pod_unavailable = stale_counts or any((str(kind).lower() in ('pod', 'pods') for kind in unavailable))
         no_scope_data = not columns and bool(getattr(_ui_view, '_matrix_failures', ()))
-        if pod_unavailable and (not total_pods) or no_scope_data:
-            _ui_view.summary_label.setText('Unavailable · Total Pods')
+        _ui_view.summary_label.setVisible('pod' in selected_types)
+        if 'pod' not in selected_types:
+            _ui_view.summary_label.clear()
+        elif pod_unavailable and (not total_pods) or no_scope_data:
+            _ui_view.summary_label.setText('Unavailable · Total Objs')
         else:
             suffix = ' · stale' if stale_counts else ' · partial' if pod_unavailable else ''
-        _ui_view.summary_label.setToolTip(f'Основные Pod в выбранном scope: {total_pods}. Batch Pod отдельно: {sum(batch_counts.values())}.')
         _ui_view.recent_label.setText(f"● Recently started {totals['Recent']}")
+        _ui_view.recent_label.setVisible('pod' in selected_types)
         _ui_view.extra_counters.setText(' · '.join((f'{key} {totals[key]}' for key in ('Completed', 'Terminating', 'Other') if totals[key])))
-        _ui_view.extra_counters.setVisible(bool(_ui_view.extra_counters.text()))
+        _ui_view.extra_counters.setVisible(bool(_ui_view.extra_counters.text()) and 'pod' in selected_types)
         from .themes import theme
         colors = theme(_ui_view.preferences.get('theme') == 'light')
         accent = colors['accent']
         def number(value):
             return f'<span style="color:{accent}">{value}</span>'
-        if not (pod_unavailable and not total_pods or no_scope_data):
-            _ui_view.summary_label.setText(number(total_pods) + '&nbsp;&nbsp;Total Pods' + suffix)
+        if 'pod' in selected_types and not (pod_unavailable and not total_pods or no_scope_data):
+            _ui_view.summary_label.setText(number(total_pods) + '&nbsp;&nbsp;Total Objs' + suffix)
         labels = {'Deployment': 'Deployments', 'StatefulSet': 'StatefulSets', 'DaemonSet': 'DaemonSets', 'ReplicaSet': 'ReplicaSets', 'ReplicationController': 'ReplicationControllers', 'CronJob': 'CronJobs', 'Job': 'Jobs', 'Pod': 'Standalone Pods'}
         parts = []
         for kind, label in labels.items():
-            if workload_counts[kind]:
-                failed = f' · {number(batch_failed[kind])} failed' if batch_failed[kind] else ''
-                parts.append(f'{label} {number(workload_counts[kind])}{failed}')
+            if kind.lower() in selected_types and workload_counts[kind]:
+                failed = f' · {batch_failed[kind]} failed' if batch_failed[kind] else ''
+                parts.append(f'{label} {workload_counts[kind]}{failed}')
         if issues:
-            parts.append(f'Workload issues {number(issues)}')
-        if batch_counts:
-            parts.append(f"Batch Pods {number(sum(batch_counts.values()))} · failed {number(batch_counts['Failed'])}")
+            parts.append(f'Workload issues {issues}')
+        if batch_counts and {'pod', 'job'} <= selected_types:
+            parts.append(f"Batch Pods {sum(batch_counts.values())} · failed {batch_counts['Failed']}")
         if unavailable:
-            parts.append('Unavailable: ' + html.escape(', '.join(sorted(unavailable))))
+            parts.append('Unavailable: ' + ', '.join(sorted(unavailable)))
         if stale_counts:
             parts.append('stale')
-        _ui_view.workload_counters.setText('(' + ' · '.join(parts) + ')' if parts else '')
-        _ui_view.workload_counters.setToolTip('Дочерние Job включены в CronJobs. Batch Pods: ' + ', '.join((f'{k} {v}' for k, v in batch_counts.items() if v)))
-        _ui_view.workload_counters.setVisible(bool(parts))
+        _ui_view.summary_label.setToolTip('\n'.join((
+            f'Основные Pod в выбранном scope: {total_pods}. Batch Pod отдельно: {sum(batch_counts.values())}.',
+            *parts)))
         if hasattr(_ui_view, 'schedules'):
             _ui_view.schedules.end()
             _ui_view.schedules.flush()

@@ -1,6 +1,7 @@
 """ResourceQuota read orchestration, independent of page construction."""
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
+from PyQt5.QtCore import QObject, Qt, pyqtSignal
 from PyQt5.QtWidgets import QLabel
 from .collection_reader import CollectionReader
 from .polling import polling_allowed
@@ -8,10 +9,19 @@ from .quota_card import QuotaCard
 from .monitoring import MonitoringCancelled
 
 
-class QuotaController:
+class QuotaController(QObject):
+    progress = pyqtSignal(object)
+
     def __init__(self, view):
+        super().__init__(view)
         self.view = view
         self.operation = None
+        self._partial_handler = None
+        self.progress.connect(self._deliver_progress, Qt.QueuedConnection)
+
+    def _deliver_progress(self, message):
+        if self._partial_handler is not None:
+            self._partial_handler(message)
 
     def load(self):
         view = self.view
@@ -42,6 +52,7 @@ class QuotaController:
                 raise
             except Exception as exc:
                 result.append((cluster['name'], '', [], str(exc)))
+            self.progress.emit((operation, cid, result))
             return result
         def load():
             if not clusters:
@@ -53,10 +64,11 @@ class QuotaController:
         def current():
             return (view._workspace_read_active('quota') and self.operation is operation
                     and generation == getattr(view, '_quota_generation', 0))
-        def display(groups):
+        def display(groups, *, final=True):
             if not current():
                 return
-            delivered[0] = True
+            if final:
+                delivered[0] = True
             from copy import deepcopy
             revision = (selected, [(cluster, namespace, failure,
                          [(q.get('metadata', {}).get('name'), q.get('status', {})) for q in quotas])
@@ -75,8 +87,18 @@ class QuotaController:
                 view.quota_layout.addStretch()
                 view._quota_render_revision = deepcopy(revision)
             failures = sum(bool(failure) for _, _, _, failure in groups)
-            view.quota_status.setText(('Квоты загружены.' if selected else 'Выберите кластеры.')
+            view.quota_status.setText(('Квоты загружены.' if final and selected else
+                                       f'Загружено кластеров: {len(partial)} из {len(clusters)}…' if selected else
+                                       'Выберите кластеры.')
                                      + (f' Ошибок: {failures}.' if failures else ''))
+        partial = {}
+        def accept_partial(message):
+            source_operation, cid, rows = message
+            if source_operation is not operation or not current():
+                return
+            partial[cid] = rows
+            display([row for cluster in clusters for row in partial.get(cluster['id'], [])], final=False)
+        self._partial_handler = accept_partial
         def failed(message):
             if current():
                 delivered[0] = True
@@ -85,6 +107,7 @@ class QuotaController:
         def finalized(outcome):
             if self.operation is not operation:
                 return
+            self._partial_handler = None
             self.operation = None
             view._loading_quotas = False
             if generation != getattr(view, '_quota_generation', 0):

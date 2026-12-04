@@ -3,6 +3,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import urlsplit, parse_qs
 from quaber.cache import SnapshotCache
 from quaber.fetch_plan import FetchPlan, collect_cluster
@@ -44,6 +45,13 @@ def fake_api(namespaces=4, forbidden=None, pod_count=0, cluster_count=4):
 
 
 class RequestTests(unittest.TestCase):
+    def test_cluster_response_timeout_reaches_http_transport(self):
+        api, _, _ = fake_api()
+        api.response_timeout = 27
+        with patch.object(api.opener, 'open', wraps=api.opener.open) as open_request:
+            api.request('c0', '/api/v1/namespaces')
+        self.assertEqual(open_request.call_args.kwargs['timeout'], 27)
+
     def test_fifty_display_metrics_share_one_usage_read_and_keep_uid_order_without_cadvisor(self):
         api, clock, clusters = fake_api()
         pods = [{'metadata': {'name': f'p{i}', 'namespace': 'ns', 'uid': f'u{i}'},

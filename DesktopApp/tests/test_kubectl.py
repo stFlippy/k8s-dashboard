@@ -4,7 +4,7 @@ import tempfile
 import subprocess
 import unittest
 import time
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 from pathlib import Path
 
 from quaber.kubectl import ProxyManager, login, run_limited, test_connection, locate_kubectl
@@ -15,6 +15,20 @@ from test_storage import CONFIG
 
 
 class KubectlTests(unittest.TestCase):
+    def test_identity_review_only_when_explicitly_requested_for_new_connection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = UserStore(Path(directory) / 'UserData')
+            api = Mock()
+            api.namespaces.return_value = ['default']
+            api.request.return_value = {'status': {'userInfo': {'username': 'alice'}}}
+            with patch('quaber.kubectl.ProxyManager'), patch('quaber.kubernetes.Kubernetes', return_value=api):
+                args = (Path('fixture.exe'), store, 'https://example.test:6443', CONFIG)
+                self.assertEqual(test_connection(*args), 1)
+                api.request.assert_not_called()
+                self.assertEqual(test_connection(*args, verify_identity=True), 1)
+                self.assertEqual(api.request.call_args.args[1],
+                                 '/apis/authentication.k8s.io/v1/selfsubjectreviews')
+
     def test_client_selection_is_explicit_then_path(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

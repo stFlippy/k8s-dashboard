@@ -98,6 +98,29 @@ class RequestPolicy:
         self.heavy = 0
         self.heavy_tickets = set()
         self.endpoint_ready_after = {}
+        self.unresponsive = set()
+        self._connection_failures = {}
+        self.health_callback = None
+
+    def mark_unresponsive(self, cid, *, generation=None):
+        with self.condition:
+            if generation is not None and generation != self._cluster(cid).get('generation', 0):
+                return
+            failures = min(3, self._connection_failures.get(cid, 0) + 1)
+            self._connection_failures[cid] = failures
+            changed = failures == 3 and cid not in self.unresponsive
+            if changed:
+                self.unresponsive.add(cid)
+        if changed and self.health_callback is not None:
+            self.health_callback(cid, True)
+
+    def clear_unresponsive(self, cid):
+        with self.condition:
+            changed = cid in self.unresponsive
+            self.unresponsive.discard(cid)
+            self._connection_failures.pop(cid, None)
+        if changed and self.health_callback is not None:
+            self.health_callback(cid, False)
 
     def bind_endpoint(self, cid, server):
         from .endpoint_budget import endpoint_key
@@ -277,9 +300,11 @@ class RequestPolicy:
             yield generation
         except urllib.error.HTTPError as exc:
             self.failed(cid, exc.code, exc.headers.get('Retry-After') if exc.headers else None, generation=generation)
+            exc._quaber_connection_attempt_recorded = True
             raise
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError) as exc:
             self.failed(cid,generation=generation)
+            exc._quaber_connection_attempt_recorded = True
             raise
         finally:
             _response_account.reset(reset)
@@ -309,6 +334,8 @@ class RequestPolicy:
             self.stats['errors'] += 1
         if status is not None and status != 429 and status < 500:
             return
+        if status is None or status >= 500:
+            self.mark_unresponsive(cid, generation=generation)
         with self.condition:
             cluster = self._cluster(cid)
             if generation is not None and generation!=cluster.get('generation',0):return
@@ -339,18 +366,25 @@ class RequestPolicy:
             cluster['until'] = max(cluster['until'], self.clock()+delay)
 
     def succeeded(self, cid, size=0, *, generation=None):
+        recovered = False
         with self.condition:
             cluster=self._cluster(cid)
             self.stats['success'] += 1
             self.stats['bytes'] += size
             if generation is not None and generation!=cluster.get('generation',0):return
             cluster['healthy_reads']=cluster.get('healthy_reads',0)+1
+            self._connection_failures.pop(cid, None)
+            if cluster['healthy_reads'] >= 3 and cid in self.unresponsive:
+                self.unresponsive.remove(cid)
+                recovered = True
             if cluster.get('degraded') and cluster['healthy_reads']>=3:
                 cluster['degraded']=False
                 cluster['failures']=0
                 cluster['generation']=cluster.get('generation',0)+1
                 cluster['draining']=bool(cluster['active'])
             self._cluster(cid)['probe'] = False
+        if recovered and self.health_callback is not None:
+            self.health_callback(cid, False)
 
     def is_degraded(self,cid):
         with self.condition:return bool(self._cluster(cid).get('degraded'))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import signal
+import time
 from pathlib import Path
 
 from PyQt5.QtCore import PYQT_VERSION_STR, Qt, qVersion, QTimer
@@ -28,12 +29,16 @@ def validate_qt_runtime() -> None:
 
 
 def main() -> int:
+    from quaber.speed_trace import SpeedTrace
+    speed_trace = SpeedTrace(time.monotonic())
+    speed_trace.startup('начало запуска приложения')
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     app = QApplication(sys.argv)
+    speed_trace.startup('QApplication создан')
     from quaber.callback_diagnostics import failure_hook
     from quaber.shutdown import ShutdownCoordinator, release_window
     shutdown = ShutdownCoordinator(app)
@@ -52,15 +57,18 @@ def main() -> int:
         shutdown.poll()
         if shutdown.accepted: return shutdown.code
         instance_lock = acquire_store_lock(app_dir)
+        speed_trace.startup('локальная блокировка UserData получена')
         shutdown.poll()
         if shutdown.accepted: return shutdown.code
         store, recovered = bootstrap_store(instance_lock)
+        speed_trace.startup('UserData загружена')
         shutdown.poll()
         if shutdown.accepted: return shutdown.code
         from quaber.ui import MainWindow
-        window = MainWindow(store, app_dir)
+        window = MainWindow(store, app_dir, speed_trace=speed_trace)
         shutdown.attach(window)
         if not shutdown.accepted: window.show()
+        speed_trace.startup('главное окно показано')
         if recovered:
             QTimer.singleShot(0, lambda: window.statusBar().showMessage(NOTICE, 30000))
         return app.exec_()

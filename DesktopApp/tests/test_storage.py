@@ -30,6 +30,36 @@ contexts:
 
 
 class StoreTests(unittest.TestCase):
+    def test_communal_cluster_setting_survives_restart_and_edit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = UserStore(root)
+            cluster = store.put_cluster('Shared', 'https://example.test:6443', 'alice', CONFIG,
+                                        communal_cluster=True)
+            self.assertTrue(UserStore(root).clusters()[0]['communalCluster'])
+            updated = store.put_cluster('Renamed', cluster['server'], 'alice', None,
+                                        cluster_id=cluster['id'])
+            self.assertTrue(updated['communalCluster'])
+            updated = store.put_cluster('Renamed', cluster['server'], 'alice', None,
+                                        cluster_id=cluster['id'], communal_cluster=False)
+            self.assertFalse(UserStore(root).clusters()[0]['communalCluster'])
+
+    def test_access_profile_survives_token_renewal_edit_and_restart(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = UserStore(root)
+            cluster = store.put_cluster('Lab', 'https://example.test:6443', 'alice', CONFIG)
+            profile = {'level': 'Чтение', 'detail': 'Доступ к namespace team'}
+            self.assertTrue(store.update_access_profile(cluster['id'], cluster['encryptedKubeconfig'], profile))
+            store.update_logins({cluster['id']: CONFIG})
+            renamed = store.put_cluster('Renamed', cluster['server'], 'alice', None,
+                                        cluster_id=cluster['id'])
+            self.assertEqual(renamed['accessProfile'], profile)
+            self.assertEqual(UserStore(root).clusters()[0]['accessProfile'], profile)
+            changed = store.put_cluster('Renamed', cluster['server'], 'bob', CONFIG,
+                                        cluster_id=cluster['id'])
+            self.assertNotIn('accessProfile', changed)
+
     def test_preferences_are_consistent_during_background_replacements(self):
         with tempfile.TemporaryDirectory() as temporary:
             store = UserStore(Path(temporary))

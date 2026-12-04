@@ -68,6 +68,37 @@ def run_dialog(dialog):
         dialog.deleteLater()
 
 
+class ClusterAlertBanner(QWidget):
+    clicked = pyqtSignal()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        from .themes import theme, write_background
+        light = self.window().preferences.get('theme') == 'light'
+        severity = getattr(self, 'severity', 0)
+        background = (write_background(light) if severity >= 3 else
+                      ('#FFF1B8' if light else '#805713') if severity else
+                      theme(light)['sidebar'])
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(background))
+        painter.fillRect(0, 0, self.width(), 1, QColor(theme(light)['border']))
+        painter.end()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class BoundedConsole(QPlainTextEdit):
     def __init__(self):
         super().__init__()
@@ -1260,6 +1291,7 @@ class ResourceDialog(QDialog):
             except Exception as exc:
                 if server_forbidden(exc) and hasattr(self.controller, 'access_denied'):
                     self.controller.access_denied.emit(cid, 'POST', f'/api/v1/namespaces/{namespace}/pods/{name}/exec')
+                    self.controller.access_profile_recheck_needed.emit(cid)
                     raise PermissionError('Нет доступа к Terminal этого Pod. Режим администратора выключен.') from exc
                 raise
         def terminal_failed(message):
@@ -2089,10 +2121,15 @@ class ResourceDialog(QDialog):
 class MainWindow(QMainWindow):
     authorization_needed = pyqtSignal(str)
     access_denied = pyqtSignal(str, str, str)
+    access_profile_recheck_needed = pyqtSignal(str)
+    access_profile_updated = pyqtSignal(str, object)
     matrix_scope_ready = pyqtSignal(object)
+    cluster_health_changed = pyqtSignal(str, bool)
 
-    def __init__(self, store: UserStore, app_dir: Path):
+    def __init__(self, store: UserStore, app_dir: Path, *, speed_trace=None):
         super().__init__()
+        from .speed_trace import SpeedTrace
+        self.speed_trace = speed_trace if speed_trace is not None else SpeedTrace()
         self.store, self.app_dir = store, app_dir
         preferences = store.preferences()
         # Legacy per-cluster paths are read only for one-time migration.
@@ -2114,15 +2151,29 @@ class MainWindow(QMainWindow):
         # resolves the current global setting when starting each client.
         self.proxy = ProxyManager(None, store)
         self.api = Kubernetes(store, self.proxy, preflight=True)
+        self.proxy.speed_trace = self.speed_trace
+        self.api.speed_trace = self.speed_trace
+        self.api.authorization.speed_trace = self.speed_trace
         from .cluster_workers import configure_cluster_threads
         self.api.authorization_required = self.authorization_needed.emit
+        self.api.request_policy.health_callback = self.cluster_health_changed.emit
+        self.cluster_health_changed.connect(self._cluster_health_changed, Qt.ConnectionType.QueuedConnection)
         self.api.access_denied = self.access_denied.emit
         self.access_denied.connect(self._on_access_denied, Qt.ConnectionType.QueuedConnection)
+        self.api.access_profile_recheck = self.access_profile_recheck_needed.emit
+        self.access_profile_recheck_needed.connect(self._on_access_profile_recheck_needed,
+                                                   Qt.ConnectionType.QueuedConnection)
+        self._access_profile_checks = set()
+        self._access_profile_checked_at = {}
         self.authorization_needed.connect(self._on_authorization_needed, Qt.ConnectionType.QueuedConnection)
         self._unauthorized_clusters = set()
         self._auth_dismissed = {}
         self._auth_busy = False
         self.preferences = store.preferences()
+        self.api.response_timeout = self.preferences.get('cluster_response_timeout', 10)
+        minimum = self.preferences.get('speed_min_ms', 0)
+        self.speed_trace.set_min_duration(minimum if type(minimum) is int and 0 <= minimum <= 600_000 else 0)
+        self.speed_trace.set_enabled(self.preferences.get('speed_measurement', False) is True)
         parallel=self.preferences.get('cluster_parallelism',2)
         configure_cluster_threads(self.api, parallel)
         self.api.request_policy.set_cluster_rate(parallel)
@@ -2156,6 +2207,7 @@ class MainWindow(QMainWindow):
         self._history_move = False
         self._pod_operations = set()
         self._matrix_generation = 0
+        self._matrix_trace_pending = None
         self.matrix_scope_ready.connect(self._matrix_scope_loaded, Qt.ConnectionType.QueuedConnection)
         self.matrix_paint_timer = QTimer(self)
         self.matrix_paint_timer.setSingleShot(True)
@@ -2175,7 +2227,7 @@ class MainWindow(QMainWindow):
         self.resource_actions = ResourceActions(self)
         root = QWidget()
         self.setCentralWidget(root)
-        layout = QHBoxLayout(root)
+        layout = QVBoxLayout(root)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.sidebar = QWidget()
@@ -2272,7 +2324,41 @@ class MainWindow(QMainWindow):
         self.shell_splitter.setStretchFactor(1, 1)
         self.shell_splitter.setSizes([240, 1200])
         self.shell_splitter.handle(1).setEnabled(False)
-        layout.addWidget(self.shell_splitter)
+        layout.addWidget(self.shell_splitter, 1)
+        self._unresponsive_clusters = set()
+        self._cluster_data_failures = {}
+        self._alert_cluster_ids = ()
+        self._inactive_at_startup = any(not c.get('enabled') for c in store.clusters())
+        self._inactive_banner_closed = False
+        self.cluster_alert = ClusterAlertBanner(root)
+        self.cluster_alert.setObjectName('clusterUnavailableBanner')
+        self.cluster_alert.setCursor(Qt.PointingHandCursor)
+        self.cluster_alert.setFocusPolicy(Qt.StrongFocus)
+        self.cluster_alert.setFixedHeight(self.statusBar().sizeHint().height() + 1)
+        self.cluster_alert.clicked.connect(lambda: self.clusters_dialog(
+            highlight_cluster_ids=self._alert_cluster_ids) if self._alert_cluster_ids else None)
+        alert_layout = QHBoxLayout(self.cluster_alert)
+        alert_layout.setContentsMargins(8, 0, 8, 0)
+        self.cluster_alert_text = QLabel()
+        self.cluster_alert_text.setTextFormat(Qt.RichText)
+        self.cluster_alert_text.setWordWrap(False)
+        self.cluster_alert_text.setAttribute(Qt.WA_TransparentForMouseEvents)
+        alert_layout.addWidget(self.cluster_alert_text, 1)
+        self.inactive_banner = QWidget(root)
+        self.inactive_banner.setObjectName('inactiveStartupBanner')
+        inactive_layout = QHBoxLayout(self.inactive_banner)
+        inactive_layout.setContentsMargins(12, 6, 12, 6)
+        self.inactive_banner_text = QLabel()
+        self.inactive_banner_text.setWordWrap(True)
+        inactive_layout.addWidget(self.inactive_banner_text, 1)
+        inactive_close = QPushButton('Закрыть')
+        inactive_close.setObjectName('closeInactiveBanner')
+        inactive_close.clicked.connect(self._dismiss_inactive_banner)
+        inactive_layout.addWidget(inactive_close)
+        layout.addWidget(self.inactive_banner)
+        self.inactive_banner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.inactive_banner.hide()
+        layout.addWidget(self.cluster_alert)
         self.nav_resize_timer = QTimer(self)
         self.nav_resize_timer.setSingleShot(True)
         self.nav_resize_timer.setInterval(250)
@@ -2291,11 +2377,8 @@ class MainWindow(QMainWindow):
         if interval:
             self.timer.start(interval)
         self._apply_theme()
+        QTimer.singleShot(0, self._sync_cluster_alerts)
         QTimer.singleShot(0, self._load_initial_matrix)
-        QTimer.singleShot(1000, self._prompt_expired_login)
-        self.auth_timer = QTimer(self)
-        self.auth_timer.timeout.connect(self._prompt_expired_login)
-        self.auth_timer.start(15000)
         self.polling_state = PollingState(self, self._resume_cluster_polling)
         self.monitoring = self.polling_state
         self.api.monitoring = self.monitoring
@@ -2305,8 +2388,59 @@ class MainWindow(QMainWindow):
         self.matrix.schedules = self.schedules
         self.schedules.changed.connect(lambda: self.matrix_paint_timer.start() if not self._closing else None)
         for timer in self.findChildren(QTimer):
-            if timer is self.timer or timer is self.auth_timer or timer is self.admin_access.timer:
+            if timer is self.timer or timer is self.admin_access.timer:
                 mark_poll_timer(timer)
+
+    def _dismiss_inactive_banner(self):
+        self._inactive_banner_closed = True
+        self.inactive_banner.hide()
+
+    def _cluster_health_changed(self, cid, unavailable):
+        if self._closing:
+            return
+        if unavailable:
+            self._unresponsive_clusters.add(cid)
+        else:
+            self._unresponsive_clusters.discard(cid)
+        self._sync_cluster_alerts()
+
+    def _sync_cluster_alerts(self):
+        if self._closing:
+            return
+        clusters = self.store.clusters()
+        enabled = {cluster['id']: cluster['name'] for cluster in clusters if cluster.get('enabled')}
+        for cid in self._unresponsive_clusters - enabled.keys():
+            self.api.request_policy.clear_unresponsive(cid)
+        self._unresponsive_clusters.intersection_update(enabled)
+        self._cluster_data_failures = {cid: count for cid, count in self._cluster_data_failures.items()
+                                       if cid in enabled and count > 0}
+        problems = [(cid, name, self._cluster_data_failures.get(cid, 0))
+                    for cid, name in enabled.items() if self._cluster_data_failures.get(cid, 0)]
+        red = [(cid, name) for cid, name, count in problems if count >= 3]
+        self._alert_cluster_ids = tuple(cid for cid, _ in red)
+        entries = []
+        for _, name, count in problems:
+            label = f'⚠ {html.escape(name)}: данные не получены'
+            if count > 1:
+                label += f' ({count})'
+            entries.append(label)
+        joined = '&nbsp;&nbsp;<b>*</b>&nbsp;&nbsp;'.join(entries)
+        if red:
+            joined += '. Чтобы убрать уведомление, отключите кластер в Настройки → Кластеры.'
+        self.cluster_alert_text.setText(joined)
+        self.cluster_alert_text.setToolTip('Не получены данные: ' + ' * '.join(name for _, name, _ in problems) if problems else '')
+        self.cluster_alert.setAccessibleName('Предупреждение о данных кластеров: ' + ' * '.join(name for _, name, _ in problems))
+        self.cluster_alert.severity = 3 if red else 1 if problems else 0
+        self.cluster_alert.setCursor(Qt.PointingHandCursor if red else Qt.ArrowCursor)
+        light = self.preferences.get('theme') == 'light'
+        self.cluster_alert_text.setStyleSheet('color: #17212D;' if light and problems and not red else 'color: #FFFFFF;' if problems else '')
+        self.cluster_alert.update()
+        disabled = [cluster['name'] for cluster in clusters if not cluster.get('enabled')]
+        show_inactive = self._inactive_at_startup and not self._inactive_banner_closed and bool(disabled)
+        if show_inactive:
+            self.inactive_banner_text.setText(
+                f"Не все кластеры в настройках активны. Отключены: {', '.join(disabled)}.")
+        self.inactive_banner.setVisible(show_inactive)
 
     def _resume_cluster_polling(self):
         from .request_policy import manual_read
@@ -2435,6 +2569,8 @@ class MainWindow(QMainWindow):
         self.log_session = LogSession(self.store.root, self, console=bool(getattr(QApplication.instance(), "quaber_console_logging", False)))
         self.log_session.bridge.message.connect(self.log_panel.append, Qt.ConnectionType.QueuedConnection)
         self.log_session.logger.info("Quaber запущен")
+        self.speed_trace.attach()
+        self.speed_trace.startup('журнал и главное окно инициализированы')
         if self.log_session.file_error:
             self.log_panel.append("ERROR  Не удалось открыть файл журнала; сообщения доступны в этой панели.")
 
@@ -2522,6 +2658,30 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(message, 15000)
 
     @pyqtSlot(str)
+    def _on_access_profile_recheck_needed(self, cluster_id):
+        if self._closing or cluster_id in self._access_profile_checks:
+            return
+        cluster = next((c for c in self.store.clusters() if c['id'] == cluster_id and c.get('enabled')), None)
+        if cluster is None:
+            return
+        current_time = time.monotonic()
+        if current_time - self._access_profile_checked_at.get(cluster_id, -float('inf')) < 30:
+            return
+        self._access_profile_checked_at[cluster_id] = current_time
+        self._access_profile_checks.add(cluster_id)
+        signature = cluster.get('encryptedKubeconfig')
+        namespaces = list(getattr(self, 'snapshot', {}).get(cluster_id, {}).get('namespaces', {}))
+        def finish(profile=None):
+            self._access_profile_checks.discard(cluster_id)
+            if (isinstance(profile, dict)
+                    and self.store.update_access_profile(cluster_id, signature, profile)):
+                self.access_profile_updated.emit(cluster_id, profile)
+        if self.background.submit(lambda: self.api.access_summary(cluster_id, namespaces, force=True),
+                                  finish, lambda _: finish(), monitor=False,
+                                  key=('access-profile-recheck', cluster_id)) is False:
+            self._access_profile_checks.discard(cluster_id)
+
+    @pyqtSlot(str)
     def _on_authorization_needed(self, identifier):
         if self._closing:
             return
@@ -2541,10 +2701,17 @@ class MainWindow(QMainWindow):
         if self._closing or self._auth_busy or not polling_allowed(self):
             return
         clusters = [c for c in self.store.clusters() if c["enabled"] and
-                    (c["id"] in self._unauthorized_clusters or self.store.login_required(c)) and
+                    c["id"] in self._unauthorized_clusters and
                     self._auth_dismissed.get(c["id"]) != self.api.authorization.signature(c)]
         if not clusters:
             return
+        processed_ids = {cluster['id'] for cluster in clusters}
+        def schedule_new_failures():
+            if any(c['enabled'] and c['id'] not in processed_ids and
+                   c['id'] in self._unauthorized_clusters and
+                   self._auth_dismissed.get(c['id']) != self.api.authorization.signature(c)
+                   for c in self.store.clusters()):
+                QTimer.singleShot(0, self._prompt_expired_login)
         self._auth_busy = True
         self.statusBar().showMessage("Восстановление авторизации…")
         def renew():
@@ -2558,7 +2725,7 @@ class MainWindow(QMainWindow):
                     unresolved.append(cluster["id"])
                 except Exception as exc:
                     from .app_logging import log_problem
-                    log_problem(cluster['name']+' · whoami',str(exc))
+                    log_problem(cluster['name']+' · вход',str(exc))
             return unresolved
         def done(unresolved):
             if not polling_allowed(self):
@@ -2593,9 +2760,11 @@ class MainWindow(QMainWindow):
             self._auth_busy = False
             self.refresh()
             self.statusBar().showMessage("Обновите kubeconfig в настройках: " + ", ".join(c['name'] for c in imported) if imported else "Готово", 15000)
+            schedule_new_failures()
         def failed(message):
             self._auth_busy = False
             self.statusBar().showMessage(message)
+            schedule_new_failures()
         self.background.submit(renew, done, failed, priority=True)
 
     @staticmethod
@@ -2678,19 +2847,13 @@ class MainWindow(QMainWindow):
             self.status_filters[status] = checkbox
             if status == "Running":
                 controls.addWidget(self.recent_label)
-        self.summary_label = QLabel("0 Total Pods")
+        self.summary_label = QLabel("0 Total Objs")
         self.summary_label.setObjectName("totalCounter")
         controls.addWidget(self.summary_label)
         self.extra_counters = QLabel()
         controls.addWidget(self.extra_counters)
         controls.addStretch(1)
         layout.addWidget(self._scroll_controls(status_strip))
-        self.workload_counters = QLabel()
-        self.workload_counters.setObjectName("workloadCounter")
-        self.workload_counters.setTextFormat(Qt.TextFormat.RichText)
-        self.workload_counters.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
-        self.workload_counters.hide()
-        controls.insertWidget(controls.indexOf(self.summary_label) + 1, self.workload_counters)
         refresh_strip = QWidget()
         refresh_strip.setObjectName("refreshStrip")
         refresh_row = QHBoxLayout(refresh_strip)
@@ -2755,6 +2918,7 @@ class MainWindow(QMainWindow):
         self.matrix.setProperty("deployMode", self.deployment_mode.active)
         self.matrix.setObjectName("podMatrix")
         self.matrix.viewport().setObjectName("matrixCanvas")
+        self.matrix.viewport().installEventFilter(self)
         self.matrix.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
 
         self.matrix.setHorizontalHeader(NamespaceHeader(Qt.Orientation.Horizontal, self.matrix))
@@ -3337,9 +3501,9 @@ class MainWindow(QMainWindow):
             width = 56 if collapsed else 240
             self.shell_splitter.setSizes([width, max(1, self.shell_splitter.width()-width)])
 
-    def clusters_dialog(self):
+    def clusters_dialog(self, *, highlight_cluster_ids=()):
         from .connection_settings import ConnectionSettings
-        ConnectionSettings(self).show()
+        ConnectionSettings(self, highlight_cluster_ids=highlight_cluster_ids).show()
 
     def _manual_refresh(self):
         from .request_policy import manual_read
@@ -3461,11 +3625,10 @@ class MainWindow(QMainWindow):
         self.matrix.group_rows = set()
         self.matrix._height_groups = set()
         self.matrix.sync_frozen()
-        self.summary_label.setText("0  Total Pods")
+        self.summary_label.setText("0  Total Objs")
         self.recent_label.setText('● Recently started 0')
         self.extra_counters.clear()
-        self.workload_counters.clear()
-        self.workload_counters.hide()
+        self.summary_label.setToolTip("")
         for status, box in self.status_filters.items():
             box.setText(f"{'Error' if status == 'Failed' else status}  0")
         self.last_updated.setText("")
@@ -3488,6 +3651,8 @@ class MainWindow(QMainWindow):
             self._matrix_visual_dirty = True
             return
         self._matrix_visual_dirty = False
+        trace = getattr(self, 'speed_trace', None)
+        paint_started = time.monotonic() if trace is not None and trace.enabled else None
         updates = self.matrix.updatesEnabled()
         syncing = getattr(self.matrix, "_syncing_frozen", False)
         geometry = self.matrix.frozen_layout_signature()
@@ -3504,6 +3669,34 @@ class MainWindow(QMainWindow):
             if self.matrix.updatesEnabled() != updates:
                 self.matrix.setUpdatesEnabled(updates)
             self._rendering_matrix = False
+            if paint_started is not None:
+                trace.duration(None, 'формирование и обновление модели матрицы', paint_started)
+
+    def trace_matrix_draw(self, plan, failures):
+        trace = self.speed_trace
+        if not trace.enabled:
+            return
+        self._matrix_trace_pending = (plan, tuple(failures))
+        if self._matrix_visual_dirty:
+            for cluster in plan.clusters:
+                trace.event(cluster.identifier, 'данные готовы; показ матрицы отложен')
+        else:
+            self.matrix.viewport().update()
+
+    def _matrix_trace_after_paint(self):
+        pending = self._matrix_trace_pending
+        if pending is None or self._closing or not self.matrix.viewport().isVisible():
+            return
+        self._matrix_trace_pending = None
+        plan, failures = pending
+        if plan.epoch != self._matrix_generation:
+            outcome = 'заменено новым обновлением'
+        else:
+            outcome = 'OK'
+        for cluster in plan.clusters:
+            result = ('частичные ошибки' if any(message.startswith(cluster.label + '/') for message in failures)
+                      else outcome)
+            self.speed_trace.finish_cluster(cluster.identifier, plan.epoch, result)
 
     def _render_matrix_content(self):
         from .matrix_presenter import MatrixPresenter
@@ -3781,6 +3974,9 @@ class MainWindow(QMainWindow):
             monitoring.overlay.setGeometry(self.workspace.rect())
             monitoring.overlay.raise_()
     def eventFilter(self, watched, event):
+        if (watched is getattr(getattr(self, 'matrix', None), 'viewport', lambda: None)()
+                and event.type() == QEvent.Type.Paint and self._matrix_trace_pending is not None):
+            QTimer.singleShot(0, self._matrix_trace_after_paint)
         if watched is getattr(self, "workspace", None) and event.type() == QEvent.Type.Resize:
             self._position_resource_panel()
         return super().eventFilter(watched, event)
@@ -3817,7 +4013,6 @@ class MainWindow(QMainWindow):
         self.deployment_mode.timer.stop()
         self.matrix_return_timer.stop()
         self.timer.stop()
-        self.auth_timer.stop()
         self.admin_access.timer.stop()
         self.api.stopped = True
         try:

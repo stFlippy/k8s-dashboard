@@ -7,6 +7,26 @@ from helpers_matrix import MemoryStore, MatrixFixture
 
 class MatrixTests(MatrixFixture, unittest.TestCase):
 
+    def test_speed_trace_finishes_after_visible_canvas_paint(self):
+        from PyQt5.QtTest import QTest
+        from quaber.fetch_plan import ClusterPlan, FetchPlan
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        trace = window.speed_trace
+        trace.set_enabled(True)
+        generation = window._matrix_generation + 1
+        window._matrix_generation = generation
+        plan = FetchPlan((ClusterPlan('c', 'Lab', 'revision'),), None, generation)
+        trace.begin_cluster('c', 'Lab', generation)
+        with self.assertLogs('quaber.speed', level='INFO') as captured:
+            window.render_matrix()
+            window.trace_matrix_draw(plan, [])
+            QTest.qWait(120)
+        self.assertIsNone(window._matrix_trace_pending)
+        self.assertTrue(any('Lab | матрица' in line and 'до отрисовки' in line
+                            for line in captured.output))
+
 
     def test_compact_roles_and_no_snapshot_mutation(self):
         m = self.window.matrix

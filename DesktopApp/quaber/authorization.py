@@ -63,8 +63,18 @@ class ClusterAuthorization:
             try:
                 executable = locate_kubectl(self.store.root.parent, self.store.preferences().get("kubectl_path", ""))
                 from .auth_queue import serialized_login
-                config = serialized_login(self.store, cluster, password,
-                                          lambda: login(executable, cluster["server"], cluster["username"], password))
+                import time
+                trace = getattr(self, 'speed_trace', None)
+                started = time.monotonic() if trace is not None and trace.enabled else None
+                try:
+                    config = serialized_login(self.store, cluster, password,
+                                              lambda: login(executable, cluster["server"], cluster["username"], password))
+                except BaseException as exc:
+                    if started is not None:
+                        trace.duration(identifier, 'kubectl login', started, type(exc).__name__)
+                    raise
+                if started is not None:
+                    trace.duration(identifier, 'kubectl login', started)
                 self.store.update_logins({identifier: config}, expected={identifier: cluster})
                 self.proxy.close(identifier)
                 # Only this successful compare-and-update path may attest an

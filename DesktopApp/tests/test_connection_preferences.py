@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 import unittest
 from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QComboBox, QDialog
+from PyQt5.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QSpinBox, QToolButton
 from quaber.ui import ClusterDialog
 from quaber.resource_list import ResourceList
 from quaber.schedule import ScheduleEngine, ScheduleInput, relative_interval
@@ -14,6 +14,18 @@ from test_ux import ShellFixture
 
 
 class ConnectionPreferenceTests(ShellFixture, unittest.TestCase):
+    def test_communal_checkbox_saves_without_relogin(self):
+        cluster = self.connection()
+        dialog = self.make_dialog(cluster)
+        self.assertFalse(dialog.communal_cluster.isChecked())
+        dialog.communal_cluster.setChecked(True)
+        with patch.object(self.window.store, 'login_required', return_value=False), \
+             patch('quaber.ui.locate_kubectl', return_value=Path('unused.exe')):
+            dialog.connect_cluster(True)
+            self.wait()
+        self.assertEqual(dialog.result(), QDialog.Accepted)
+        self.assertTrue(self.window.store.clusters()[0]['communalCluster'])
+
     def connection(self, name='Lab', **kwargs):
         return self.window.store.put_cluster(name, 'https://example.test:6443', 'alice', CONFIG, **kwargs)
 
@@ -29,12 +41,56 @@ class ConnectionPreferenceTests(ShellFixture, unittest.TestCase):
             self.assertLessEqual(picker.width(), picker.sizeHint().width() + 5)
             self.assertGreaterEqual(picker.width(), picker.fontMetrics().horizontalAdvance('120 мин') + 32)
             table = next(t for t in dialog.findChildren(ResourceList) if t.property('clusterSettings'))
-            self.assertEqual(table.columnCount(), 6)
+            self.assertEqual(table.columnCount(), 7)
             self.assertNotIn('Сохранённый вход', [table.headerItem().text(i) for i in range(table.columnCount())])
-            self.assertIsNotNone(table.itemWidget(table.topLevelItem(0), 3))
+            self.assertEqual(table.item(0, 3).text(), 'Включён')
+            menu_button = table.itemWidget(table.topLevelItem(0), 6).findChild(QToolButton)
+            self.assertEqual([action.text() for action in menu_button.menu().actions() if not action.isSeparator()],
+                             ['Настроить / войти', 'Проверить связь', 'Отключить', 'Удалить подключение…'])
             dialog.accept()
             return QDialog.Accepted
         with patch('quaber.ui.run_dialog', side_effect=inspect): self.window.clusters_dialog()
+
+    def test_inline_check_forces_rights_refresh(self):
+        self.connection()
+        self.api.access_summary.return_value = {'level': 'Чтение', 'detail': 'Проверено'}
+        def inspect(dialog):
+            dialog.show()
+            dialog.sections.setCurrentRow(2)
+            table = next(t for t in dialog.findChildren(ResourceList) if t.property('clusterSettings'))
+            entry = table.topLevelItem(0)
+            table.itemWidget(entry, 6).findChild(QToolButton).menu().actions()[0].trigger()
+            self.app.processEvents()
+            host = table.itemWidget(entry.child(0), 0)
+            check = next(button for button in host.findChildren(QDialogButtonBox)[0].buttons()
+                         if button.text() == 'Проверить')
+            with patch.object(self.window.store, 'login_required', return_value=False), \
+                 patch('quaber.ui.locate_kubectl', return_value=Path('unused.exe')), \
+                 patch('quaber.ui.test_connection', return_value=2):
+                check.click()
+                self.wait()
+            self.api.access_summary.assert_called_once()
+            self.assertTrue(self.api.access_summary.call_args.kwargs['force'])
+            dialog.accept()
+            return QDialog.Accepted
+        with patch('quaber.ui.run_dialog', side_effect=inspect):
+            self.window.clusters_dialog()
+
+    def test_cluster_response_timeout_is_applied_and_saved(self):
+        def inspect(dialog):
+            dialog.show()
+            self.app.processEvents()
+            timeout = dialog.findChild(QSpinBox, 'clusterResponseTimeout')
+            self.assertEqual(timeout.value(), 10)
+            self.assertEqual(timeout.suffix(), '')
+            timeout.setValue(27)
+            self.assertEqual(self.window.api.response_timeout, 27)
+            dialog.accept()
+            return QDialog.Accepted
+        with patch('quaber.ui.run_dialog', side_effect=inspect):
+            self.window.clusters_dialog()
+        QTest.qWait(250)
+        self.assertEqual(self.window.store.preferences()['cluster_response_timeout'], 27)
 
     def make_dialog(self, connection=None):
         root = Path(self.temp.name)

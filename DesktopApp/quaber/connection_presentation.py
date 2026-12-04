@@ -34,12 +34,3 @@ class TimeZonePicker(AppComboBox):
 
     def text(self):
         return self.currentData() or ''
-
-
-class ConnectionStatePicker(AppComboBox):
-    """Scrolling the connection table must not switch monitoring on or off."""
-    def wheelEvent(self, event):
-        if self.view().isVisible():
-            super().wheelEvent(event)
-        else:
-            event.ignore()

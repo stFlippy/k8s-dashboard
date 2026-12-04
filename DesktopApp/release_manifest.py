@@ -122,7 +122,8 @@ def inventory(root):
         'build_environment': environment, 'exclusions': exclusions,
         'payload_bytes_excluding_manifest': sum((root / p).stat().st_size for p in files),
         'packaging': {'mode': 'onedir', 'contents_directory': '.', 'optimize': 0,
-                      'strip': False, 'upx': False, 'zip': 'DEFLATE level 9'},
+                      'strip': False, 'upx': False,
+                      'zip': None if os.environ.get('QUABER_BUILD_NO_ARCHIVE') == '1' else 'DEFLATE level 9'},
         'runtime': runtime, 'sha256': files}, indent=2), encoding='utf-8')
 
 

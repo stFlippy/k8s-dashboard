@@ -120,7 +120,7 @@ class CounterUITests(unittest.TestCase):
         self.assertFalse(self.window.findChildren(QCheckBox, 'recentFilter'))
         self.assertEqual(self.window.status_filters['Running'].text(), 'Running  0')
         self.assertEqual(self.window.recent_label.text(), '● Recently started 1')
-        self.assertEqual(label_text(self.window.summary_label), '1  Total Pods')
+        self.assertEqual(label_text(self.window.summary_label), '1  Total Objs')
         self.window.status_filters['Running'].setChecked(False)
         self.assertEqual(self.window.matrix.cell_visuals(0, 1), ())
         self.assertEqual(self.window.recent_label.text(), '● Recently started 1')
@@ -134,14 +134,14 @@ class CounterUITests(unittest.TestCase):
         self.window.snapshot['other'] = copy.deepcopy(self.window.snapshot['c'])
         self.window.snapshot['c']['namespaces']['ns2'] = copy.deepcopy(self.window.snapshot['c']['namespaces']['ns'])
         self.window.render_matrix()
-        self.assertEqual(label_text(self.window.summary_label), '3  Total Pods')
+        self.assertEqual(label_text(self.window.summary_label), '3  Total Objs')
         self.window.views.active['selectedClusterIds'] = ['c']
         self.window.views.active['selectedNamespaces'] = ['ns']
         self.window.render_matrix()
-        self.assertEqual(label_text(self.window.summary_label), '1  Total Pods')
+        self.assertEqual(label_text(self.window.summary_label), '1  Total Objs')
         self.window.search.setText('absent')
         self.window.render_matrix()
-        self.assertEqual(label_text(self.window.summary_label), '0  Total Pods')
+        self.assertEqual(label_text(self.window.summary_label), '0  Total Objs')
 
     def test_batch_errors_and_extra_counts_are_visible_and_clickable(self):
         scope = self.window.snapshot['c']['namespaces']['ns']
@@ -152,14 +152,30 @@ class CounterUITests(unittest.TestCase):
         self.assertEqual(self.window.matrix_counts['pods']['Failed'], 0)
         self.assertEqual(self.window.matrix_counts['batch']['Failed'], 1)
         self.assertIn('Completed 1', self.window.extra_counters.text())
-        self.assertIn('CronJobs 1 · 1 failed', label_text(self.window.workload_counters))
-        self.assertNotIn('<a ', self.window.workload_counters.text())
-        self.assertEqual(self.window.workload_counters.textInteractionFlags(), Qt.NoTextInteraction)
+        self.assertIn('CronJobs 1 · 1 failed', self.window.summary_label.toolTip())
+        self.assertFalse(hasattr(self.window, 'workload_counters'))
         scope['pods'] = []
         scope['_type_errors'] = {'pod': 'synthetic forbidden'}
         self.window.render_matrix()
-        self.assertEqual(label_text(self.window.summary_label), 'Unavailable · Total Pods')
-        self.assertIn('Unavailable', self.window.workload_counters.text())
+        self.assertEqual(label_text(self.window.summary_label), 'Unavailable · Total Objs')
+        self.assertIn('Unavailable', self.window.summary_label.toolTip())
+
+    def test_summary_omits_disabled_resource_types_even_with_stale_snapshot(self):
+        scope = self.window.snapshot['c']['namespaces']['ns']
+        scope['daemon_sets'] = [obj('DaemonSet', 'agent')]
+        scope['cron_jobs'] = [obj('CronJob', 'cron')]
+        scope['_type_errors'] = {'daemonset': 'synthetic forbidden'}
+        self.window.preferences['matrix_resource_types'] = ['deployment', 'pod', 'replicaset']
+        self.window.render_matrix()
+        summary = self.window.summary_label.toolTip()
+        self.assertIn('Deployments', summary)
+        self.assertNotIn('DaemonSet', summary)
+        self.assertNotIn('CronJob', summary)
+        self.assertNotIn('Unavailable', summary)
+        self.window.preferences['matrix_resource_types'] = ['deployment']
+        self.window.render_matrix()
+        self.assertTrue(self.window.summary_label.isHidden())
+        self.assertNotIn('Batch Pods', self.window.summary_label.text())
 
     def test_new_equal_snapshot_reuses_topology_but_rebinds_actual_resources(self):
         from quaber.resource_index import index_scope

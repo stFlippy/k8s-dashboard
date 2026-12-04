@@ -3,6 +3,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import formatdate
+from unittest.mock import Mock
 from urllib.parse import urlsplit, parse_qs
 from quaber.fetch_plan import FetchPlan, collect_cluster
 from quaber.request_policy import RequestPolicy
@@ -11,6 +12,17 @@ from v3_helpers import FakeClock
 
 
 class NetworkErrorsTests(unittest.TestCase):
+    def test_proxy_start_failure_counts_once_per_connection_attempt(self):
+        api, _, _ = fake_api(cluster_count=1)
+        changes = []
+        api.request_policy.health_callback = lambda cid, unavailable: changes.append((cid, unavailable))
+        api.proxy.url = Mock(side_effect=TimeoutError('proxy did not start'))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for attempt in range(1, 4):
+                with self.assertRaises(TimeoutError):
+                    pool.submit(api.request, 'c0', '/api/v1/pods').result()
+                self.assertEqual(changes, [('c0', True)] if attempt == 3 else [])
+
     def test_retry_after_http_date_long_and_malformed_values(self):
         for header in ('600', formatdate(1600, usegmt=True)):
             clock = FakeClock()
@@ -39,6 +51,7 @@ class NetworkErrorsTests(unittest.TestCase):
             api.opener.route = expired
             current, errors = pool.submit(collect_cluster, api, plan, plan.clusters[0], old['namespaces']).result()
         self.assertTrue(errors)
+        self.assertFalse(current['_read_success'])
         self.assertEqual(sum(len(s['pods']) for s in current['namespaces'].values()), 217)
         for ns, scope in current['namespaces'].items():
             self.assertEqual(scope['pods'], old['namespaces'][ns]['pods'])
@@ -48,6 +61,8 @@ class NetworkErrorsTests(unittest.TestCase):
 
     def test_three_failures_allow_one_half_open_probe_while_other_cluster_progresses(self):
         api, clock, clusters = fake_api()
+        health_changes = []
+        api.request_policy.health_callback = lambda cid, unavailable: health_changes.append((cid, unavailable))
         api.request_policy.jitter = lambda a, b: 1.
         api.opener.route = lambda req: (503, {}, {'message': 'synthetic transient'})
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -55,6 +70,7 @@ class NetworkErrorsTests(unittest.TestCase):
                 before = clock()
                 with self.assertRaises(RuntimeError): pool.submit(api.request, 'c0', '/api/v1/pods').result()
                 self.assertEqual(api.request_policy.clusters['c0']['failures'], failures)
+                self.assertEqual(health_changes, [('c0', True)] if failures == 3 else [])
                 self.assertEqual(api.request_policy.clusters['c0']['until'], before+delay)
                 clock.advance(delay)
             entered, release = threading.Event(), threading.Event()

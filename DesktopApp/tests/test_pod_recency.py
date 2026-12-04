@@ -63,9 +63,16 @@ class PodActivityTests(unittest.TestCase):
                 self.assertEqual(pod_marker_style(pod, True), expected)
                 self.assertTrue(pod["_recent"])
                 pod["_stale"] = True
-                self.assertEqual(pod_marker_style(pod, True), (COLORS["Unknown"], False))
+                self.assertEqual(pod_marker_style(pod, True), (COLORS[phase], False))
         unready = {"status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "False"}]}, "_recent": True}
         self.assertEqual(pod_marker_style(unready, True), (COLORS["Pending"], False))
+
+    def test_stale_visual_keeps_last_known_state_color(self):
+        from quaber.matrix_presentation import PodVisual
+        for status in ('Running', 'Pending', 'Failed'):
+            visual = PodVisual(('c', 'pod', 'ns', status), status, COLORS[status], True, True,
+                               'Previous snapshot')
+            self.assertEqual(pod_marker_style(visual), (COLORS[status], False))
 
 
 class DeploymentModeTests(unittest.TestCase):
